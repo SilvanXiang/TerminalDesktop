@@ -1,0 +1,45 @@
+[package]
+name = "tdesk"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "A mouse-driven desktop in your terminal, locally and over SSH"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress","deflate"] }
+rar-rs = "0.25"
+tempfile = "3"
+dirs = "6"
+trash = "5.4.2"
+crossterm = "0.29"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "=10.0.6", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png","jpeg","gif","webp","bmp"] }
+portable-pty = "0.9"
+tui-term = "0.3.4"
+vt100 = "0.16"
+unicode-width = "0.2"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+russh-sftp = "2"
+tokio = { version = "1", features = ["process","rt-multi-thread","io-util","time"] }
+
+pulldown-cmark = { version = "0.10", default-features = false }
+itertools = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.43"
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+unicode-segmentation = "1.14"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
+
+[profile.release]
+strip = true
+opt-level = 2
