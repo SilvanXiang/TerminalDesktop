@@ -16,9 +16,9 @@ Download the latest executable for your system from [Releases](https://github.co
 
 | System | Download | First run |
 | --- | --- | --- |
-| Windows x64 | [tdesk.exe](https://github.com/SilvanXiang/TerminalDesktop/releases/download/v1.0.0/tdesk.exe) | `.\tdesk.exe` |
-| macOS (Apple silicon) | [tdesk-macos-arm64](https://github.com/SilvanXiang/TerminalDesktop/releases/download/v1.0.0/tdesk-macos-arm64) | `chmod +x tdesk-macos-arm64 && ./tdesk-macos-arm64` |
-| Linux x86_64 | [tdesk-linux-x86_64](https://github.com/SilvanXiang/TerminalDesktop/releases/download/v1.0.0/tdesk-linux-x86_64) | `chmod +x tdesk-linux-x86_64 && ./tdesk-linux-x86_64` |
+| Windows x64 | [tdesk.exe](https://github.com/SilvanXiang/TerminalDesktop/releases/latest/download/tdesk.exe) | `.\tdesk.exe` |
+| macOS (Apple silicon) | [tdesk-macos-arm64](https://github.com/SilvanXiang/TerminalDesktop/releases/latest/download/tdesk-macos-arm64) | `chmod +x tdesk-macos-arm64 && ./tdesk-macos-arm64` |
+| Linux x86_64 | [tdesk-linux-x86_64](https://github.com/SilvanXiang/TerminalDesktop/releases/latest/download/tdesk-linux-x86_64) | `chmod +x tdesk-linux-x86_64 && ./tdesk-linux-x86_64` |
 
 To launch TDesk from anywhere, name the executable `tdesk` (`tdesk.exe` on Windows) and move it to a directory on your `PATH`.
 
@@ -33,7 +33,7 @@ Double-click a file to open it, right-click for a menu, or drag a window by its 
 
 **Transfer files between your computer and a server**
 
-Drop local files into the terminal to upload them to the active remote folder. To bring files back, select one or more remote files, right-click **Send to my PC** and confirm. The files go to your Downloads folder.
+Drop local files into the terminal. Check the files, host and destination folder, then click **Upload** or press **Y** to confirm. Press Enter or Esc to cancel. To bring files back, select one or more remote files, right-click **Send to my PC** and confirm. The files go to your Downloads folder.
 
 ![The Send to my PC action on studio.zip after uploading it to a remote folder](images/transfer.png)
 

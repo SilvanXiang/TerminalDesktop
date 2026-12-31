@@ -12,6 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 type Cancel = Arc<AtomicBool>;
@@ -30,10 +31,69 @@ impl<R: Read> Read for Checked<'_, R> {
     }
 }
 
+const MAX_ENTRIES: usize = 10_000;
+const MAX_OUTPUT: u64 = 4 << 30;
+
+fn space_budget(dir: &Path) -> Result<u64> {
+    #[cfg(unix)]
+    let free = {
+        let stat = rustix::fs::statvfs(dir)?;
+        stat.f_bavail.saturating_mul(stat.f_frsize)
+    };
+    #[cfg(windows)]
+    let free = {
+        use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut available = 0;
+        // The path stays NUL-terminated and available is writable for this call.
+        if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) }
+            == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        available
+    };
+    // Leave room for directory entries, allocation rounding and other programs.
+    let budget = free.saturating_sub(128 << 20).min(MAX_OUTPUT);
+    ensure!(budget > 0, "Insufficient space for archive staging");
+    Ok(budget)
+}
+
+fn check_entries(sizes: impl ExactSizeIterator<Item = u64>, mut budget: u64) -> Result<()> {
+    ensure!(
+        sizes.len() <= MAX_ENTRIES,
+        "Archive exceeds {MAX_ENTRIES} entries"
+    );
+    for size in sizes {
+        budget = budget
+            .checked_sub(size)
+            .context("Archive exceeds extraction budget")?;
+    }
+    Ok(())
+}
+
+fn copy_entry(reader: &mut dyn Read, out: &mut File, remaining: &mut u64) -> io::Result<()> {
+    *remaining -= io::copy(&mut reader.take(*remaining), out)?;
+    if *remaining == 0 && reader.read(&mut [0])? != 0 {
+        return Err(io::Error::other("Archive exceeds extraction budget"));
+    }
+    Ok(())
+}
+
 fn extract(source: &Path, dest: &Path, cancel: &Cancel) -> Result<()> {
+    let limit = space_budget(dest.parent().unwrap())?;
+    extract_with_limit(source, dest, cancel, limit)
+}
+
+fn extract_with_limit(source: &Path, dest: &Path, cancel: &Cancel, limit: u64) -> Result<()> {
     fs::create_dir(dest)?;
+    let mut remaining = limit;
     // Only regular files and directories in a fresh staging directory.
-    let unpack = |name: &str, dir: bool, reader: &mut dyn Read| -> io::Result<()> {
+    let mut unpack = |name: &str, dir: bool, reader: &mut dyn Read| -> io::Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("Cancelled"));
+        }
         let mut path = dest.to_owned();
         for part in name.trim_end_matches(['/', '\\']).split(['/', '\\']) {
             if part == "." {
@@ -51,23 +111,42 @@ fn extract(source: &Path, dest: &Path, cancel: &Cancel) -> Result<()> {
             return fs::create_dir_all(path);
         }
         fs::create_dir_all(path.parent().unwrap())?;
-        io::copy(&mut Checked(reader, cancel), &mut File::create_new(path)?)?;
-        Ok(())
+        copy_entry(
+            &mut Checked(reader, cancel),
+            &mut File::create_new(path)?,
+            &mut remaining,
+        )
     };
     match crate::apps::extension(source.to_str().context("Invalid archive name")?).as_str() {
         "zip" => {
             let mut zip = zip::ZipArchive::new(File::open(source)?)?;
+            ensure!(
+                zip.len() <= MAX_ENTRIES,
+                "Archive exceeds {MAX_ENTRIES} entries"
+            );
+            let mut declared = limit;
+            for i in 0..zip.len() {
+                declared = declared
+                    .checked_sub(zip.by_index_data(i)?.size())
+                    .context("Archive exceeds extraction budget")?;
+            }
             for i in 0..zip.len() {
                 let mut f = zip.by_index(i)?;
                 ensure!(
                     f.enclosed_name().is_some() && !f.is_symlink(),
                     "Unsafe ZIP entry"
                 );
-                unpack(&f.name()?.into_owned(), f.is_dir(), &mut f)?;
+                let name = f.name()?.into_owned();
+                unpack(&name, f.is_dir(), &mut f)?;
             }
         }
         "7z" => {
-            let mut seven = sevenz_rust2::ArchiveReader::open(source, Default::default())?;
+            let mut seven = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+                File::open(source)?,
+                Default::default(),
+                256 << 10,
+            )?;
+            check_entries(seven.archive().files.iter().map(|e| e.size()), limit)?;
             seven.for_each_entries(|entry, reader| {
                 unpack(entry.name(), entry.is_directory(), reader)?;
                 Ok(true)
@@ -75,9 +154,13 @@ fn extract(source: &Path, dest: &Path, cancel: &Cancel) -> Result<()> {
         }
         "rar" => {
             let mut rar = rar_rs::ArchiveReader::open(source)?;
+            check_entries(rar.entries().map(|e| e.unpacked_size()), limit)?;
             rar.extract_all_with(
                 dest,
                 rar_rs::ExtractOptions::default()
+                    .max_total_unpacked_bytes(Some(limit))
+                    .max_disk_write_bytes(Some(limit))
+                    .max_dict_size(Some(256 << 20))
                     .skip_links(true)
                     .with_cancel(cancel.clone()),
             )?;
@@ -180,7 +263,6 @@ fn remote_pack(
     marker: &str,
     cancel: &Cancel,
 ) -> Result<bool> {
-    use std::{io::Write, process::Stdio, time::Duration};
     let script = include_bytes!("pack.py");
     let params = serde_json::to_vec(&(
         dir.address(),
@@ -188,48 +270,88 @@ fn remote_pack(
         files.iter().map(Location::name).collect::<Vec<_>>(),
         name,
     ))?;
-    let mut child = store
-        .0
-        .as_ref()
-        .unwrap()
-        .profile
-        .ssh(false)?
-        .arg(format!(
-            "python3 -I -u -c 'import sys;exec(sys.stdin.buffer.read({}))'",
-            script.len()
-        ))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let sent = input
-        .write_all(script)
-        .and_then(|_| input.write_all(&params))
-        .and_then(|_| input.write_all(b"\n"));
-    let output = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut response = String::new();
-        output.take(8192).read_to_string(&mut response)?;
-        Ok::<_, io::Error>(response)
-    });
-    while child.try_wait()?.is_none() {
-        if cancel.load(Ordering::Relaxed) || sent.is_err() {
-            drop(input);
-            for _ in 0..30 {
-                if child.try_wait()?.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let _ = child.kill();
-            child.wait()?;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let mut command = store.0.as_ref().unwrap().profile.ssh(false)?;
+    command.arg(format!(
+        "python3 -I -u -c 'import sys;exec(sys.stdin.buffer.read({}))'",
+        script.len()
+    ));
+    run_helper(
+        command,
+        script,
+        &params,
+        cancel,
+        Duration::from_secs(30 * 60),
+    )
+}
+
+fn run_helper(
+    command: std::process::Command,
+    script: &[u8],
+    params: &[u8],
+    cancel: &Cancel,
+    limit: Duration,
+) -> Result<bool> {
+    use std::process::Stdio;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        process::Command,
+        time::timeout,
+    };
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-    let response = reader.join().unwrap()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let mut child = Command::from(command)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap().take(8192);
+        let mut response = String::new();
+        let result = {
+            let run = timeout(limit, async {
+                // SFTP-only hosts may close the pipe before reading the script.
+                let sent = async {
+                    input.write_all(script).await?;
+                    input.write_all(params).await?;
+                    input.write_all(b"\n").await
+                }
+                .await;
+                output.read_to_string(&mut response).await?;
+                let status = child.wait().await?;
+                if !status.success() && !response.lines().any(|s| s == "READY") {
+                    return Ok(());
+                }
+                sent?;
+                Ok::<_, anyhow::Error>(())
+            });
+            tokio::pin!(run);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break Err(anyhow::anyhow!("Cancelled"));
+                }
+                if let Ok(done) = timeout(Duration::from_millis(100), &mut run).await {
+                    break done.context("Remote compression timed out").and_then(|v| v);
+                }
+            }
+        };
+        drop(input);
+        if result.is_err()
+            && timeout(Duration::from_millis(750), child.wait())
+                .await
+                .is_err()
+        {
+            child.start_kill()?;
+            timeout(Duration::from_secs(2), child.wait()).await??;
+        }
+        result?;
+        Ok::<_, anyhow::Error>(response)
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    let response = result?;
     if !response.lines().any(|s| s == "READY") {
         return Ok(false);
     }
@@ -242,13 +364,22 @@ fn remote_pack(
 }
 
 // SFTP-only servers can still use the local codecs.
-fn copy_tree(store: &Store, source: &Location, dir: &Location, cancel: &Cancel) -> Result<()> {
+fn copy_tree(
+    store: &Store,
+    source: &Location,
+    dir: &Location,
+    cancel: &Cancel,
+    created: &mut Vec<Location>,
+) -> Result<()> {
     let mut pending = vec![(source.clone(), dir.clone())];
     while let Some((item, parent)) = pending.pop() {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        let dest = parent.join(&item.name())?;
         if store.archive_dir(&item)? {
-            let dest = parent.join(&item.name())?;
-            store.mkdir(&dest)?;
+            store.mkdir_private(&dest)?;
+            if dest.remote {
+                created.push(dest.clone());
+            }
             for child in store.list(&item)? {
                 pending.push((child.loc, dest.clone()));
             }
@@ -257,6 +388,9 @@ fn copy_tree(store: &Store, source: &Location, dir: &Location, cancel: &Cancel) 
                 ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
                 Ok(())
             })?;
+            if dest.remote {
+                created.push(dest);
+            }
         }
     }
     Ok(())
@@ -271,15 +405,19 @@ fn run(
     cancel: &Cancel,
 ) -> Result<()> {
     let target = dir.join(name)?;
+    let mut temp = tempfile::Builder::new();
+    temp.prefix(".tdesk-").rand_bytes(16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.permissions(fs::Permissions::from_mode(0o700));
+    }
     let stage = if dir.remote {
         ensure!(
             !store.list(dir)?.iter().any(|e| e.name == name),
             "Destination already exists"
         );
-        let tmp = tempfile::Builder::new()
-            .prefix(".tdesk-")
-            .rand_bytes(16)
-            .tempdir()?;
+        let tmp = temp.tempdir()?;
         if !unpack {
             // A chroot can give SFTP and SSH different meanings for the same path.
             let marker = dir.join(tmp.path().file_name().unwrap().to_str().unwrap())?;
@@ -293,7 +431,7 @@ fn run(
         tmp
     } else {
         ensure!(!target.path.try_exists()?, "Destination already exists");
-        tempfile::tempdir_in(&dir.path)?
+        temp.tempdir_in(&dir.path)?
     };
     let tmp = Location {
         remote: false,
@@ -303,7 +441,17 @@ fn run(
         let input = tmp.join("inputs")?;
         store.mkdir(&input)?;
         for file in &mut files {
-            copy_tree(store, file, &input, cancel)?;
+            if unpack {
+                ensure!(!store.archive_dir(file)?, "Expected a regular archive");
+                let limit = space_budget(&input.path)?;
+                store.copy(file, &input, |_, size| {
+                    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                    ensure!(size <= limit, "Archive exceeds staging budget");
+                    Ok(())
+                })?;
+            } else {
+                copy_tree(store, file, &input, cancel, &mut Vec::new())?;
+            }
             *file = input.join(&file.name())?;
         }
     }
@@ -316,11 +464,31 @@ fn run(
         pack(&files, &result.path, cancel)?
     }
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-    if dir.remote {
-        copy_tree(store, &result, dir, cancel)
-    } else {
-        store.rename(&result, &target)
+    if !dir.remote {
+        return store.rename(&result, &target);
     }
+    if !unpack {
+        return copy_tree(store, &result, dir, cancel, &mut Vec::new());
+    }
+    let staging = dir.join(&tmp.name())?;
+    store.mkdir_private(&staging)?;
+    let mut created = Vec::new();
+    let upload = copy_tree(store, &result, &staging, cancel, &mut created).and_then(|_| {
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        store.rename(&staging.join(name)?, &target)
+    });
+    // Only delete paths created by this transfer, children before their parents.
+    if let Err(err) = &upload {
+        for path in created.iter().rev() {
+            store
+                .delete(path)
+                .with_context(|| format!("{err} · could not clean up {}", staging.address()))?;
+        }
+    }
+    store
+        .delete(&staging)
+        .with_context(|| format!("Could not clean up {}", staging.address()))?;
+    upload
 }
 impl Desk {
     pub fn archive(

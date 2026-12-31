@@ -42,14 +42,18 @@ use std::{
 enum Msg {
     Input(std::io::Result<Event>),
     Output(u64, Vec<u8>),
+    ShellError(u64, std::io::Error),
     Ended(u64),
     Video(video::Frame),
+    VideoReady(u64, Result<Box<video::Video>>),
     Plugin(u64, Location, Result<App>),
     Progress(String),
     Copied(Location, Result<usize>),
     Archived(Location, Result<String>),
+    AttachmentReady,
+    Directory(desk::Directory),
     Restarted(Result<Box<Desk>>),
-    Thumb(Location, Option<image::DynamicImage>),
+    Thumb(u64, Location, Option<image::DynamicImage>),
     FolderSize(u64, Result<u64>),
 }
 impl Desk {
@@ -74,7 +78,11 @@ impl Desk {
                 Event::Resize(w, h) => self.resize(w, h),
                 Event::Paste(s) => {
                     if let Some(dir) = self.upload_target() {
-                        self.copy(drop_files::paths(&s)?, dir)?;
+                        self.dialog = Some(dialog::Dialog::upload(
+                            dir,
+                            drop_files::paths(&s)?,
+                            self.store.0.as_ref().unwrap().profile.address.clone(),
+                        ));
                         return Ok(true);
                     }
                     if let Some(form) = &mut self.dialog {
@@ -101,7 +109,7 @@ impl Desk {
                         match &mut self.wins[i].app {
                             App::Files(b) => b.active().paste_find(&s),
                             App::Text(_, editor) => editor.paste(&s)?,
-                            App::Terminal(sh) => sh.send(&s)?,
+                            App::Terminal(sh) => sh.paste(s)?,
                             _ => (),
                         }
                     }
@@ -116,6 +124,12 @@ impl Desk {
                     return Ok(!w.hidden);
                 }
             }
+            Msg::ShellError(id, e) => {
+                if self.wins.iter().any(|w| w.id == id) {
+                    bail!("Shell #{id} · {e}");
+                }
+                return Ok(false);
+            }
             Msg::Ended(id) => {
                 self.wins.retain(|w| w.id != id);
                 if self
@@ -125,6 +139,15 @@ impl Desk {
                 {
                     self.tiling = None;
                 }
+            }
+            Msg::VideoReady(id, result) => {
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id == id)
+                    && let App::Image(_, m) = &mut w.app
+                {
+                    m.video_ready(result);
+                    return Ok(!w.hidden);
+                }
+                return Ok(false);
             }
             Msg::Video(frame) => {
                 if let Some(w) = self.wins.iter_mut().find(|w| w.id == frame.id)
@@ -155,6 +178,7 @@ impl Desk {
                     String::new()
                 };
             }
+            Msg::Directory(load) => return self.directory_ready(load),
             Msg::Restarted(result) => {
                 self.connecting = false;
                 let mut fresh = result?;
@@ -164,7 +188,11 @@ impl Desk {
                 fresh.wins[0].id = fresh.serial;
                 fresh.pixels = std::mem::take(&mut self.pixels);
                 *self = *fresh;
+                if self.base.remote {
+                    self.refresh(&self.base.clone())?;
+                }
             }
+            Msg::AttachmentReady => (),
             Msg::Archived(dir, result) => {
                 self.copying = None;
                 self.transfer.clear();
@@ -188,7 +216,11 @@ impl Desk {
                 }
                 return Ok(false);
             }
-            Msg::Thumb(loc, img) => {
+            Msg::Thumb(session, loc, img) => {
+                if self.session != session {
+                    return Ok(false);
+                }
+                self.thumbnails.active = None;
                 if let Some(im) = img
                     && let Some(slot) = self.thumbs.get_mut(&loc)
                 {
@@ -319,6 +351,9 @@ fn main() -> Result<()> {
             .transpose()?
             .unwrap_or_default(),
     )?;
+    if d.base.remote {
+        d.refresh(&d.base.clone())?;
+    }
     let dir = env::var_os("TDESK_PLUGIN_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| env::home_dir().map(|h| h.join(".config/tdesk/plugins")));

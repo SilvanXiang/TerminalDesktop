@@ -1,10 +1,14 @@
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mod};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::mpsc::SyncSender,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
+    },
     thread,
 };
 
@@ -14,7 +18,69 @@ pub struct Shell {
     pub parser: vt100::Parser,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    writer: InputQueue,
+}
+
+struct InputQueue {
+    tx: SyncSender<String>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl InputQueue {
+    const LIMIT: usize = 2 << 20;
+
+    fn new(mut writer: impl Write + Send + 'static, id: u64, events: SyncSender<Msg>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<String>(128);
+        let queue = Self {
+            tx,
+            bytes: Arc::default(),
+        };
+        let bytes = queue.bytes.clone();
+        thread::spawn(move || {
+            for data in rx {
+                let result = writer
+                    .write_all(data.as_bytes())
+                    .and_then(|_| writer.flush());
+                bytes.fetch_sub(data.len(), Ordering::Relaxed);
+                if let Err(error) = result {
+                    let _ = events.send(Msg::ShellError(id, error));
+                    break;
+                }
+            }
+        });
+        queue
+    }
+
+    fn enqueue(&self, data: String) -> Result<()> {
+        let size = data.len();
+        ensure!(size <= Self::LIMIT, "Shell input exceeds 2 MiB");
+        // One producer, one consumer. Enqueue a whole paste or none of it.
+        ensure!(
+            self.bytes.load(Ordering::Relaxed) <= Self::LIMIT - size,
+            "Shell input queue full"
+        );
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        if let Err(e) = self.tx.try_send(data) {
+            self.bytes.fetch_sub(size, Ordering::Relaxed);
+            match e {
+                TrySendError::Full(_) => bail!("Shell input queue full"),
+                TrySendError::Disconnected(_) => bail!("Shell input closed"),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn paste_input(screen: &vt100::Screen, text: String) -> Result<String> {
+    if screen.bracketed_paste() {
+        ensure!(
+            !text.contains("\x1b[201~"),
+            "Paste contains a terminal end marker"
+        );
+        Ok(format!("\x1b[200~{text}\x1b[201~"))
+    } else {
+        Ok(text)
+    }
 }
 
 impl Shell {
@@ -45,7 +111,7 @@ impl Shell {
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let writer = InputQueue::new(pair.master.take_writer()?, id, tx.clone());
         thread::spawn(move || {
             let mut buf = [0; 8192];
             while let Ok(n) = reader.read(&mut buf) {
@@ -66,7 +132,8 @@ impl Shell {
         self.parser.process(bytes);
         if bytes.windows(4).any(|q| q == b"\x1b[6n") {
             let (row, col) = self.parser.screen().cursor_position();
-            self.send(&format!("\x1b[{};{}R", row + 1, col + 1))?;
+            self.writer
+                .enqueue(format!("\x1b[{};{}R", row + 1, col + 1))?;
         }
         Ok(())
     }
@@ -81,10 +148,9 @@ impl Shell {
         }
         Ok(())
     }
-    pub fn send(&mut self, s: &str) -> Result<()> {
-        self.writer.write_all(s.as_bytes())?;
-        self.writer.flush()?;
-        Ok(())
+    pub fn paste(&self, text: String) -> Result<()> {
+        self.writer
+            .enqueue(paste_input(self.parser.screen(), text)?)
     }
     pub fn key(&mut self, k: KeyEvent) -> Result<()> {
         let s = match k.code {
@@ -110,7 +176,7 @@ impl Shell {
             }
             .to_owned(),
         };
-        self.send(&s)
+        self.writer.enqueue(s)
     }
 }
 impl Drop for Shell {

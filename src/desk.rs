@@ -58,7 +58,49 @@ impl SortBy {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Directory {
+    token: std::sync::Weak<()>,
+    result: Result<(Location, Vec<Entry>)>,
+    renamed: Option<(Location, Location)>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Directory {
+    fn request(
+        store: &Store,
+        tx: &SyncSender<Msg>,
+        dir: Location,
+        address: Option<String>,
+        renamed: Option<(&Location, &Location)>,
+    ) -> Arc<()> {
+        // The last tab losing its token cancels obsolete directory batches.
+        let pending = Arc::new(());
+        let token = Arc::downgrade(&pending);
+        let (store, tx) = (store.clone(), tx.clone());
+        let renamed = renamed.map(|(a, b)| (a.clone(), b.clone()));
+        std::thread::spawn(move || {
+            let result = (|| {
+                let target = match address {
+                    Some(input) => store.resolve_dir(&dir, &input)?,
+                    None => dir,
+                };
+                let items = store.list_until(&target, || token.strong_count() == 0)?;
+                Ok((target, items))
+            })();
+            if token.strong_count() != 0 {
+                let _ = tx.send(Msg::Directory(Self {
+                    token,
+                    result,
+                    renamed,
+                }));
+            }
+        });
+        pending
+    }
+}
+
 pub struct Tab {
+    pub loading: Option<Arc<()>>,
     pub dir: Location,
     pub items: Arc<Vec<Entry>>,
     pub focus: usize,
@@ -70,13 +112,18 @@ pub struct Tab {
 }
 impl Tab {
     pub fn load(store: &Store, dir: Location, grid: bool, sort: SortBy) -> Result<Self> {
-        let mut items = store.list(&dir)?;
+        let mut items = if dir.remote {
+            Vec::new()
+        } else {
+            store.list(&dir)?
+        };
         if !dir.is_pc() {
             sort.apply(&mut items);
         }
         Ok(Self {
             dir,
             items: Arc::new(items),
+            loading: None,
             focus: 0,
             offset: 0,
             selected: BTreeSet::new(),
@@ -370,6 +417,8 @@ pub struct Desk {
     pub picker: Picker,
     pub pixels: crate::media::Pixels,
     pub thumbs: HashMap<Location, Option<Media>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub thumbnails: crate::media::Thumbnails,
     pub serial: u64,
     pub last: Option<(u64, Position, crate::input::ClickTime)>,
 }
@@ -415,13 +464,20 @@ pub fn new_desk(
         picker,
         pixels: Default::default(),
         thumbs: Default::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        thumbnails: Default::default(),
         copying: None,
         transfer: String::new(),
         clip: String::new(),
         serial: 0,
         last: None,
     };
-    d.action(Action::New)?;
+    // A remote listing must start after Msg::Restarted installs this desk.
+    let tab = Tab::load(&d.store, d.base.clone(), false, SortBy::Name)?;
+    d.push(App::Files(Browser {
+        tabs: vec![tab],
+        current: 0,
+    }));
     Ok(d)
 }
 fn centered(area: Rect, (width, height): (u16, u16)) -> Rect {
@@ -434,6 +490,7 @@ fn centered(area: Rect, (width, height): (u16, u16)) -> Rect {
         h,
     )
 }
+
 pub fn fit(mut r: Rect, a: Rect) -> Rect {
     r.width = r.width.clamp(32, a.width);
     r.height = r.height.clamp(10, a.height);
@@ -580,11 +637,40 @@ impl Desk {
         }
         self.base.clone()
     }
+    pub fn navigate_address(&mut self, input: String) -> Result<()> {
+        let dir = self.dir();
+        #[cfg(not(target_arch = "wasm32"))]
+        if dir.remote {
+            let i = self.top().unwrap();
+            if let App::Files(b) = &mut self.wins[i].app {
+                b.active().loading = Some(Directory::request(
+                    &self.store,
+                    &self.tx,
+                    dir,
+                    Some(input),
+                    None,
+                ));
+            }
+            return Ok(());
+        }
+        let target = self.store.resolve_dir(&dir, &input)?;
+        self.navigate(target)
+    }
     pub fn navigate(&mut self, loc: Location) -> Result<()> {
         let i = self.top().unwrap();
         let body = self.wins[i].body();
         if let App::Files(b) = &mut self.wins[i].app {
             let mut next = Tab::load(&self.store, loc, b.tab().grid, b.tab().sort)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if next.dir.remote {
+                next.loading = Some(Directory::request(
+                    &self.store,
+                    &self.tx,
+                    next.dir.clone(),
+                    None,
+                    None,
+                ));
+            }
             if next.dir.is_pc() {
                 next.focus = next
                     .items
@@ -605,19 +691,89 @@ impl Desk {
         dir: &Location,
         renamed: Option<(&Location, &Location)>,
     ) -> Result<()> {
-        self.thumbs.retain(|loc, _| {
-            loc.remote != dir.remote || loc.path.parent() != Some(dir.path.as_path())
-        });
+        self.thumbs
+            .retain(|loc, _| loc.parent().as_ref() != Some(dir));
+        #[cfg(not(target_arch = "wasm32"))]
+        if dir.remote {
+            let mut token = None;
+            for win in &mut self.wins {
+                if let App::Files(b) = &mut win.app {
+                    for tab in &mut b.tabs {
+                        if tab.dir == *dir {
+                            tab.loading = Some(
+                                token
+                                    .get_or_insert_with(|| {
+                                        Directory::request(
+                                            &self.store,
+                                            &self.tx,
+                                            dir.clone(),
+                                            None,
+                                            renamed,
+                                        )
+                                    })
+                                    .clone(),
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.apply_directory(dir, renamed, None, None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn directory_ready(&mut self, load: Directory) -> Result<bool> {
+        let Some(token) = load.token.upgrade() else {
+            return Ok(false);
+        };
+        match load.result {
+            Ok((dir, items)) => {
+                let renamed = load.renamed.as_ref().map(|(a, b)| (a, b));
+                self.apply_directory(&dir, renamed, Some(&token), Some(items))?;
+                Ok(true)
+            }
+            Err(err) => {
+                for win in &mut self.wins {
+                    if let App::Files(b) = &mut win.app {
+                        for tab in &mut b.tabs {
+                            if tab.loading.as_ref().is_some_and(|p| Arc::ptr_eq(p, &token)) {
+                                tab.loading = None;
+                            }
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+    fn apply_directory(
+        &mut self,
+        dir: &Location,
+        renamed: Option<(&Location, &Location)>,
+        token: Option<&Arc<()>>,
+        mut results: Option<Vec<Entry>>,
+    ) -> Result<()> {
         let mut snapshots: HashMap<SortBy, Arc<Vec<Entry>>> = HashMap::new();
         for win in &mut self.wins {
             let body = win.body();
             if let App::Files(b) = &mut win.app {
                 for tab in &mut b.tabs {
-                    if tab.dir == *dir {
+                    let matched = match token {
+                        Some(token) => tab.loading.as_ref().is_some_and(|p| Arc::ptr_eq(p, token)),
+                        None => tab.dir == *dir,
+                    };
+                    if matched {
+                        tab.loading = None;
+                        if tab.dir != *dir {
+                            *tab = Tab::load(&self.store, dir.clone(), tab.grid, tab.sort)?;
+                        }
                         if !snapshots.contains_key(&tab.sort) {
                             let mut items = match snapshots.values().next() {
                                 Some(prior) => prior.as_ref().clone(),
-                                None => self.store.list(dir)?,
+                                None => match results.take() {
+                                    Some(items) => items,
+                                    None => self.store.list(dir)?,
+                                },
                             };
                             if !dir.is_pc() {
                                 tab.sort.apply(&mut items);
@@ -721,8 +877,7 @@ impl Desk {
                 anyhow::bail!("{} · {e:#} · {removed} deleted", loc.name())
             }
             removed += 1;
-            self.clipboard
-                .retain(|c| c.remote != loc.remote || !c.path.starts_with(&loc.path));
+            self.clipboard.retain(|c| !c.starts_with(loc));
         }
         self.refresh(&request.folder)?;
         self.status = format!("Deleted {removed} item(s)");
@@ -749,6 +904,19 @@ impl Desk {
                     }
                 }
                 let tab = crate::desk::Tab::load(&self.store, dir, false, SortBy::Name)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let tab = if tab.dir.remote {
+                    let loading = Some(Directory::request(
+                        &self.store,
+                        &self.tx,
+                        tab.dir.clone(),
+                        None,
+                        None,
+                    ));
+                    crate::desk::Tab { loading, ..tab }
+                } else {
+                    tab
+                };
                 self.push(App::Files(Browser {
                     tabs: vec![tab],
                     current: 0,
@@ -861,12 +1029,11 @@ impl Desk {
                                 }
                             }
                             Parent => {
-                                let mut d = t.dir.clone();
-                                if d.path.pop() {
-                                    return self.navigate(d);
+                                if let Some(parent) = t.dir.parent() {
+                                    return self.navigate(parent);
                                 }
                                 #[cfg(windows)]
-                                if !d.remote && d.path.has_root() {
+                                if !t.dir.remote && t.dir.path.has_root() {
                                     self.navigate(Location::computer())?;
                                 }
                             }
@@ -883,6 +1050,7 @@ impl Desk {
                                 let t = crate::desk::Tab {
                                     dir: t.dir.clone(),
                                     items: t.items.clone(),
+                                    loading: t.loading.clone(),
                                     grid: t.grid,
                                     sort: t.sort,
                                     find: None,
@@ -921,10 +1089,7 @@ impl Desk {
                                 for win in &self.wins {
                                     if let App::Text(path, _) = &win.app
                                         && win.dirty()
-                                        && targets.iter().any(|loc| {
-                                            path.remote == loc.remote
-                                                && path.path.starts_with(&loc.path)
-                                        })
+                                        && targets.iter().any(|loc| path.starts_with(loc))
                                     {
                                         anyhow::bail!(
                                             "Save or discard edits to {} first",

@@ -322,8 +322,7 @@ impl Desk {
                 Esc => self.address = None,
                 Enter => {
                     let input = field.text.clone();
-                    let target = self.store.resolve_dir(&self.dir(), &input)?;
-                    self.navigate(target)?;
+                    self.navigate_address(input)?;
                     self.address = None;
                 }
                 _ => field.edit(k),
@@ -350,8 +349,9 @@ impl Desk {
                         let App::Text(loc, ed) = &mut self.wins[i].app else {
                             return Ok(());
                         };
-                        let mut dir = loc.clone();
-                        dir.path.pop();
+                        let dir = loc
+                            .parent()
+                            .ok_or_else(|| anyhow::anyhow!("Missing parent directory"))?;
                         let dest = dir.join(&value)?;
                         if ed.readonly {
                             ensure!(
@@ -497,6 +497,14 @@ impl Desk {
                 }
             }
             App::Image(_, media) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if media.opening.is_some() {
+                    return if k.code == Esc {
+                        self.action(A::Close)
+                    } else {
+                        Ok(())
+                    };
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(v) = &mut media.video {
                     return match k.code {
@@ -865,7 +873,7 @@ impl Desk {
                 && r.contains(p)
             {
                 #[cfg(not(target_arch = "wasm32"))]
-                if media.video.is_some() {
+                if media.video.is_some() || media.opening.is_some() {
                     return Ok(());
                 }
                 media.zoom.step(
@@ -965,6 +973,10 @@ impl Desk {
         if let App::Image(_, media) = &mut w.app
             && m.kind == Down(Left)
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if media.opening.is_some() {
+                return Ok(());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(v) = &mut media.video {
                 let (bar, _, _) = v.timeline(body);

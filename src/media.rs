@@ -22,6 +22,52 @@ pub fn picture(bytes: Vec<u8>) -> Result<DynamicImage> {
     r.limits(limits);
     Ok(r.decode()?)
 }
+
+#[derive(Default)]
+pub struct Thumbnails {
+    worker: Option<SyncSender<Location>>,
+    pub active: Option<Location>,
+}
+
+impl crate::Desk {
+    pub fn load_thumbnail(&mut self, visible: Vec<Location>) -> Result<()> {
+        // Recompute the next job from the current frame on each completion.
+        // No batch of requests can outlive a scroll or a directory change.
+        if let Some(loc) = &self.thumbnails.active {
+            if !visible.contains(loc) {
+                self.thumbs.remove(loc);
+            }
+            return Ok(());
+        }
+        let Some(loc) = visible.iter().find(|loc| !self.thumbs.contains_key(*loc)) else {
+            return Ok(());
+        };
+        if self.thumbs.len() >= 192 {
+            self.thumbs.retain(|key, _| visible.contains(key));
+        }
+        let tx = self.thumbnails.worker.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let events = self.tx.clone();
+            let session = self.session;
+            std::thread::spawn(move || {
+                for loc in rx {
+                    let img = Store(None)
+                        .read(&loc, 8 << 20)
+                        .and_then(picture)
+                        .map(|im| im.thumbnail(96, 54));
+                    if events.send(Msg::Thumb(session, loc, img.ok())).is_err() {
+                        break;
+                    }
+                }
+            });
+            tx
+        });
+        tx.try_send(loc.clone())?;
+        self.thumbnails.active = Some(loc.clone());
+        self.thumbs.insert(loc.clone(), None);
+        Ok(())
+    }
+}
 // SIXEL and OSC 1337 paint pixels at the cursor. Their bytes have no character width.
 struct Placement {
     area: Rect,
@@ -117,11 +163,13 @@ impl Pixels {
         out.flush()
     }
 }
+type RenderKey = (u16, u16, bool, Zoom);
 pub struct Media {
     pub img: DynamicImage,
     pub zoom: Zoom,
-    cache: Option<((u16, u16, bool, Zoom), Arc<Protocol>)>,
+    cache: Option<(RenderKey, Arc<Protocol>)>,
     pub video: Option<Box<Video>>,
+    pub opening: Option<crate::video::Opening>,
 }
 impl Media {
     pub fn still(img: DynamicImage) -> Self {
@@ -130,6 +178,7 @@ impl Media {
             zoom: Zoom::default(),
             cache: None,
             video: None,
+            opening: None,
         }
     }
     pub fn video(
@@ -139,11 +188,28 @@ impl Media {
         tx: SyncSender<Msg>,
         slow: bool,
     ) -> Result<Self> {
-        let video = Video::new(loc, store, id, tx, slow)?;
-        let (w, h) = video.size;
-        let mut media = Self::still(DynamicImage::new_rgb8(w, h));
-        media.video = Some(Box::new(video));
+        let mut media = Self::still(DynamicImage::new_rgb8(1, 1));
+        media.opening = Some(crate::video::Opening::begin(
+            loc.clone(),
+            store.clone(),
+            id,
+            tx,
+            slow,
+        )?);
         Ok(media)
+    }
+    pub fn video_ready(&mut self, result: Result<Box<Video>>) {
+        match result.and_then(|mut player| {
+            player.start(0.)?;
+            Ok(player)
+        }) {
+            Ok(player) => {
+                self.img = DynamicImage::new_rgb8(player.size.0, player.size.1);
+                self.video = Some(player);
+                self.opening = None;
+            }
+            Err(e) => self.opening.as_mut().unwrap().status = format!("Video unavailable · {e:#}"),
+        }
     }
     pub fn update(&mut self, frame: crate::video::Frame) -> Result<bool> {
         if !self.video.as_mut().unwrap().receive(&frame)? {

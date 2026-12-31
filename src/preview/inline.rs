@@ -43,9 +43,17 @@ pub(super) struct Images {
     markers: HashMap<char, usize>,
     pictures: Vec<Picture>,
     placements: Vec<Placement>,
-    pending: Vec<usize>,
+    pending: Vec<(usize, usize)>,
+    relayout: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    loading: Option<(usize, std::sync::mpsc::Receiver<Option<DynamicImage>>)>,
 }
+const MAX_IMAGES: usize = 128;
+const MAX_LINK: usize = 4096;
 fn picture(link: &str, wiki: bool) -> Option<Picture> {
+    if link.len() > MAX_LINK {
+        return None;
+    }
     let (target, size) = link.rsplit_once('|').unwrap_or((link, ""));
     let target = target.trim().replace("%20", " ");
     let (w, h) = size.split_once('x').unwrap_or((size, ""));
@@ -71,24 +79,34 @@ fn picture(link: &str, wiki: bool) -> Option<Picture> {
     })
 }
 impl Picture {
-    fn read(&self, note: &Location, store: &Store) -> Result<DynamicImage> {
-        let dir = note.path.parent().unwrap();
-        #[cfg(target_arch = "wasm32")]
-        let canonical = |path: &Path| store.attachment_path(path);
-        #[cfg(not(target_arch = "wasm32"))]
-        let canonical = |path: &Path| -> Result<_> {
-            if note.remote {
-                let server = store.0.as_ref().unwrap();
-                server.attachment_path(&path.to_string_lossy().replace('\\', "/"))
+    fn read(target: &str, wiki: bool, note: &Location, store: &Store) -> Result<DynamicImage> {
+        let dir = note
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Missing note folder"))?;
+        let canonical = |loc: &Location| -> Result<Location> {
+            #[cfg(target_arch = "wasm32")]
+            let path = store.attachment_path(&loc.path)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let path = if note.remote {
+                store.0.as_ref().unwrap().attachment_path(&loc.address())?
             } else {
-                Ok(path.canonicalize()?)
-            }
+                loc.path.canonicalize()?
+            };
+            Ok(Location {
+                path,
+                remote: note.remote,
+            })
         };
-        let root = canonical(dir)?;
-        let mut options = vec![dir.join(&self.target)];
-        if self.wiki && !self.target.contains('/') {
+        let root = canonical(&dir)?;
+        let mut options = vec![
+            target
+                .split('/')
+                .filter(|part| *part != ".")
+                .try_fold(dir.clone(), |loc, part| loc.join(part))?,
+        ];
+        if wiki && !target.contains('/') {
             for sub in ["Images", "images", "Attachments", "attachments", "assets"] {
-                options.push(dir.join(sub).join(&self.target));
+                options.push(dir.join(sub)?.join(target)?);
             }
         }
         for candidate in options {
@@ -96,13 +114,7 @@ impl Picture {
                 continue;
             };
             ensure!(path.starts_with(&root), "Image outside note folder");
-            let bytes = store.read(
-                &Location {
-                    path,
-                    remote: note.remote,
-                },
-                8 << 20,
-            )?;
+            let bytes = store.read(&path, 8 << 20)?;
             let img = media::picture(bytes)?;
             return Ok(if img.width() > 1400 || img.height() > 1400 {
                 img.thumbnail(1400, 1400)
@@ -129,50 +141,65 @@ impl Picture {
 impl Images {
     fn parse(input: &str) -> Self {
         let mut result = Self::default();
-        let mut literals = Vec::new();
         let mut links = Vec::new();
-        for (event, range) in Parser::new_ext(input, markdown_options()).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Image { dest_url, .. }) => {
-                    if let Some(img) = picture(&dest_url, false) {
-                        links.push((range.clone(), img))
-                    }
-                    literals.push(range)
+        let mut cursor = 0;
+        // Scan gaps between protected Markdown ranges once. Each run of nested
+        // openers consumes a single closing delimiter, even for malformed input.
+        let wiki = |mut at: usize, end: usize, links: &mut Vec<_>| {
+            while links.len() < MAX_IMAGES && at < end {
+                let Some(i) = input[at..end].find("![[") else {
+                    break;
+                };
+                let start = at + i;
+                let rest = &input[start + 3..end];
+                let Some(j) = rest.find([']', '\n']) else {
+                    break;
+                };
+                at = start + 3 + j + 1;
+                if !rest[j..].starts_with("]]") {
+                    continue;
                 }
+                at += 1;
+                let start = input[start..at - 2].rfind("![[").unwrap() + start;
+                if !input[..start].ends_with('\\')
+                    && let Some(img) = picture(&input[start + 3..at - 2], true)
+                {
+                    links.push((start..at, img));
+                }
+            }
+        };
+        for (event, range) in Parser::new_ext(input, markdown_options()).into_offset_iter() {
+            if links.len() == MAX_IMAGES {
+                break;
+            }
+            if range.start < cursor {
+                continue;
+            }
+            let image = match event {
+                Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url),
                 Event::Code(_)
                 | Event::Html(_)
                 | Event::InlineHtml(_)
-                | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => literals.push(range),
-                _ => (),
-            }
-        }
-        let mut literals = literals.into_iter().peekable();
-        for (start, _) in input.match_indices("![[") {
-            while literals.next_if(|r| r.end <= start).is_some() {}
-            if literals.peek().is_some_and(|r| r.start <= start) || input[..start].ends_with('\\') {
-                continue;
-            }
-            let rest = &input[start + 3..];
-            let Some(end) = rest.find([']', '\n']) else {
-                continue;
+                | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => None,
+                _ => continue,
             };
-            if rest[end..].starts_with("]]")
-                && let Some(img) = picture(&rest[..end], true)
+            wiki(cursor, range.start, &mut links);
+            cursor = range.end;
+            if links.len() < MAX_IMAGES
+                && let Some(url) = image
+                && let Some(img) = picture(&url, false)
             {
-                links.push((start..start + end + 5, img))
+                links.push((range, img));
             }
         }
-        links.sort_unstable_by_key(|(r, _)| r.start);
+        wiki(cursor, input.len(), &mut links);
         let mut cursor = 0;
         let used: std::collections::HashSet<_> = input
             .chars()
             .filter(|c| ('\u{e000}'..='\u{f8ff}').contains(c))
             .collect();
         let mut codes = ('\u{e000}'..='\u{f8ff}').filter(|c| !used.contains(c));
-        for (r, img) in links.into_iter().take(128) {
-            if r.start < cursor {
-                continue;
-            }
+        for (r, img) in links {
             let Some(marker) = codes.next() else { break };
             result.source.push_str(&input[cursor..r.start]);
             result.source.push(marker);
@@ -228,10 +255,10 @@ impl Images {
                     }
                     let pic = &mut self.pictures[idx];
                     if pic.size.is_none() && !pic.failed {
-                        if !visible.contains(&rows.len()) {
-                            self.pending.push(rows.len())
+                        if note.remote || !visible.contains(&rows.len()) {
+                            self.pending.push((rows.len() + height, idx))
                         } else {
-                            match pic.read(note, store) {
+                            match Picture::read(&pic.target, pic.wiki, note, store) {
                                 Ok(img) => {
                                     pic.size = Some((img.width(), img.height()));
                                     pic.full = Some(img);
@@ -290,20 +317,38 @@ impl Preview {
         picker: &Picker,
         theme: Theme,
     ) {
-        if !text.contains("![") {
+        if self.images.is_none() && !text.contains("![") {
             return;
         }
         let images = self.images.get_or_insert_with(|| Images::parse(text));
         if images.pictures.is_empty() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((index, rx)) = &images.loading {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                result => {
+                    let pic = &mut images.pictures[*index];
+                    pic.full = result.ok().flatten();
+                    pic.failed = pic.full.is_none();
+                    if let Some(img) = &pic.full {
+                        pic.size = Some((img.width(), img.height()));
+                    }
+                    images.loading = None;
+                    images.relayout = true;
+                }
+            }
+        }
         let bottom = self.top + area.height as usize - 1;
-        if self.theme != theme
+        if images.relayout
+            || self.theme != theme
             || self.width != area.width
-            || images
-                .pending
-                .iter()
-                .any(|row| *row >= self.top && *row < bottom)
+            || (!note.remote
+                && images
+                    .pending
+                    .iter()
+                    .any(|&(row, _)| row >= self.top && row < bottom))
         {
             if self.theme != theme || self.width != area.width {
                 for picture in &mut images.pictures {
@@ -311,6 +356,7 @@ impl Preview {
                     picture.cached = None;
                 }
             }
+            images.relayout = false;
             self.rows = images.layout(
                 note,
                 store,
@@ -335,13 +381,58 @@ impl Preview {
                         pic.full = None;
                     }
                 }
-            } else if pic.full.is_none() && !pic.failed {
-                match pic.read(note, store) {
+            } else if !note.remote && pic.full.is_none() && !pic.failed {
+                match Picture::read(&pic.target, pic.wiki, note, store) {
                     Ok(img) => pic.full = Some(img),
                     Err(_) => pic.failed = true,
                 }
             }
         }
+    }
+    // The result channel belongs to this preview. Closing, editing or switching
+    // sessions drops it, so a stale completion cannot update another document.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_attachment(
+        &mut self,
+        note: &Location,
+        store: &Store,
+        body: Rect,
+        tx: &std::sync::mpsc::SyncSender<crate::Msg>,
+    ) {
+        let Some(images) = self.images.as_mut() else {
+            return;
+        };
+        if images.loading.is_some() {
+            return;
+        }
+        let end = self.top + body.height as usize - 1;
+        let index = images
+            .placements
+            .iter()
+            .find(|p| {
+                let pic = &images.pictures[p.index];
+                !pic.failed && pic.full.is_none() && p.row < end && p.row + p.h as usize > self.top
+            })
+            .map(|p| p.index)
+            .or_else(|| {
+                images
+                    .pending
+                    .iter()
+                    .find(|(row, _)| (self.top..end).contains(row))
+                    .map(|&(_, i)| i)
+            });
+        let Some(index) = index else { return };
+        let pic = &images.pictures[index];
+        let (target, wiki) = (pic.target.clone(), pic.wiki);
+        let (note, store, tx) = (note.clone(), store.clone(), tx.clone());
+        let (send, rx) = std::sync::mpsc::sync_channel(1);
+        images.loading = Some((index, rx));
+        std::thread::spawn(move || {
+            let img = Picture::read(&target, wiki, &note, &store).ok();
+            if send.send(img).is_ok() {
+                let _ = tx.send(crate::Msg::AttachmentReady);
+            }
+        });
     }
     pub fn paint_images(
         &mut self,
@@ -374,6 +465,9 @@ impl Preview {
                         1,
                     ),
                 );
+                continue;
+            }
+            if pic.full.is_none() {
                 continue;
             }
             let cut = self.top.saturating_sub(p.row) as u16;

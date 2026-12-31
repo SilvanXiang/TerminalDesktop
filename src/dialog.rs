@@ -6,7 +6,9 @@ use crate::{
     ui::{icons, paint, panel, text},
 };
 use anyhow::{Context, Result, ensure};
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{Frame, layout::Rect};
 
 enum Task {
@@ -24,6 +26,12 @@ enum Task {
         dir: Location,
         files: Vec<Location>,
     },
+    Upload {
+        dir: Location,
+        files: Vec<Location>,
+        host: String,
+        index: usize,
+    },
 }
 pub struct Dialog {
     task: Task,
@@ -33,6 +41,18 @@ pub struct Dialog {
 const FORMATS: [&str; 3] = ["zip", "rar", "7z"];
 
 impl Dialog {
+    pub fn upload(dir: Location, files: Vec<Location>, host: String) -> Self {
+        Self {
+            task: Task::Upload {
+                dir,
+                files,
+                host,
+                index: 0,
+            },
+            fields: vec![],
+            active: None,
+        }
+    }
     pub fn remote(address: Option<&str>) -> Result<Self> {
         if let Some(address) = address {
             return Ok(Self {
@@ -113,6 +133,7 @@ impl Dialog {
             } => 7,
             Task::Archive { .. } => 9,
             Task::Download { .. } => 7,
+            Task::Upload { .. } => 9,
         };
         Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h)
     }
@@ -167,6 +188,7 @@ impl Dialog {
             Task::Archive { extract: true, .. } => (" Extract to… ", " Extract "),
             Task::Archive { .. } => (" Compress to… ", " Create  "),
             Task::Download { .. } => (" Send to my PC ", " Send  Y "),
+            Task::Upload { .. } => (" Upload local files? ", "Upload  Y"),
         };
         panel(f, r, title, p.accent, p.panel);
         let x = r.x + 2;
@@ -296,6 +318,63 @@ impl Dialog {
                     p.panel,
                 );
             }
+            Task::Upload {
+                dir,
+                files,
+                host,
+                index,
+            } => {
+                let hint = if files.len() > 1 {
+                    "  ↑ ↓ Review"
+                } else {
+                    ""
+                };
+                text(
+                    f,
+                    x,
+                    r.y + 1,
+                    width,
+                    &format!("File {} of {}{hint}", index + 1, files.len()),
+                    p.dim,
+                    p.panel,
+                );
+                text(
+                    f,
+                    x,
+                    r.y + 2,
+                    width,
+                    &icons::label(&files[*index].address(), width as usize),
+                    p.ink,
+                    p.panel,
+                );
+                text(
+                    f,
+                    x,
+                    r.y + 4,
+                    width,
+                    &icons::label(host, width as usize),
+                    p.accent,
+                    p.panel,
+                );
+                text(
+                    f,
+                    x,
+                    r.y + 5,
+                    width,
+                    &icons::label(&dir.address(), width as usize),
+                    p.ink,
+                    p.panel,
+                );
+                text(
+                    f,
+                    x,
+                    row,
+                    width - 21,
+                    &format!("{} selected", files.len()),
+                    p.dim,
+                    p.panel,
+                );
+            }
             Task::Download { dir, files } => {
                 let label = if files.len() == 1 {
                     files[0].name()
@@ -417,6 +496,7 @@ impl Desk {
                 std::fs::create_dir_all(&dir.path)?;
                 self.copy(files.clone(), dir.clone())?;
             }
+            Task::Upload { dir, files, .. } => self.copy(files.clone(), dir.clone())?,
             Task::Archive {
                 dir,
                 files,
@@ -437,9 +517,25 @@ impl Desk {
             return Ok(());
         }
         let form = self.dialog.as_mut().unwrap();
+        if let Task::Upload { index, files, .. } = &mut form.task {
+            match k.code {
+                Up => *index = index.saturating_sub(1),
+                Down => *index = (*index + 1).min(files.len() - 1),
+                Char('y' | 'Y')
+                    if k.kind != KeyEventKind::Press
+                        || !KeyModifiers::SHIFT.contains(k.modifiers)
+                        || self.area.width < 48
+                        || self.area.height < 12 =>
+                {
+                    return Ok(());
+                }
+                _ => (),
+            }
+        }
         let confirm = matches!(
             form.task,
             Task::Download { .. }
+                | Task::Upload { .. }
                 | Task::Connected {
                     confirming: true,
                     ..

@@ -1,10 +1,9 @@
 pub(crate) mod icons;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::Msg;
+#[cfg(target_arch = "wasm32")]
+use crate::media;
 use crate::{
     desk::*,
     input::{BAR, FileBar, TabStrip, dock_width, selection},
-    media,
     theme::Theme,
 };
 use ratatui::{
@@ -13,8 +12,6 @@ use ratatui::{
     style::{Color, Style},
     widgets::{Block, BorderType, Clear},
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::thread;
 
 use anyhow::Result;
 use unicode_width::UnicodeWidthStr;
@@ -267,6 +264,18 @@ impl Desk {
                     text(f, right, r.bottom() - 1, 1, "◢", edge, p.panel);
                 }
             }
+            let report = |f: &mut Frame, error: anyhow::Error| {
+                let message = format!(" Draw failed · {error:#} ");
+                text(
+                    f,
+                    body.x,
+                    body.bottom(),
+                    body.width,
+                    &message,
+                    p.hot,
+                    p.panel,
+                );
+            };
             match &mut w.app {
                 App::Files(b) => {
                     let tabs = TabStrip::new(b, r);
@@ -362,7 +371,9 @@ impl Desk {
                             f,
                             body,
                             body.y + body.height / 2,
-                            if t.find.is_some() {
+                            if t.loading.is_some() {
+                                "Loading…"
+                            } else if t.find.is_some() {
                                 "No matches"
                             } else {
                                 "Empty folder"
@@ -436,16 +447,23 @@ impl Desk {
                         if t.grid {
                             let mut shown = false;
                             if img && !entry.loc.remote && entry.size <= 8 << 20 {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if jobs.len() < 192 {
+                                    jobs.push(entry.loc.clone());
+                                }
                                 if let Some(Some(thumb)) = self.thumbs.get_mut(&entry.loc) {
-                                    thumb.draw(
-                                        f,
-                                        Rect::new(c.x + 1, c.y, c.width - 2, 4),
-                                        &self.picker,
-                                        over,
-                                        &mut self.pixels,
-                                    )?;
-                                    shown = true
-                                } else if !self.thumbs.contains_key(&entry.loc) {
+                                    shown = thumb
+                                        .draw(
+                                            f,
+                                            Rect::new(c.x + 1, c.y, c.width - 2, 4),
+                                            &self.picker,
+                                            over,
+                                            &mut self.pixels,
+                                        )
+                                        .is_ok();
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                if !self.thumbs.contains_key(&entry.loc) {
                                     jobs.push(entry.loc.clone())
                                 }
                             }
@@ -498,7 +516,9 @@ impl Desk {
                             )
                         }
                     }
-                    let mut summary = if t.find.is_some() {
+                    let mut summary = if t.loading.is_some() {
+                        " Loading… ".into()
+                    } else if t.find.is_some() {
                         let noun = if t.len() == 1 { "match" } else { "matches" };
                         let mut label = format!(" {} {noun}  ·  Esc clear ", t.len());
                         if r.width >= 56 {
@@ -546,6 +566,10 @@ impl Desk {
                             &self.picker,
                             self.theme,
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if loc.remote {
+                            preview.request_attachment(loc, &self.store, body, &self.tx);
+                        }
                     }
                     editor.draw(
                         f,
@@ -553,11 +577,26 @@ impl Desk {
                         active && !dialog && self.prompt.is_none() && self.chooser.is_none(),
                         self.theme,
                     );
-                    if let Some(preview) = &mut editor.preview {
-                        preview.paint_images(f, body, &self.picker, over, &mut self.pixels)?;
+                    if let Some(preview) = &mut editor.preview
+                        && let Err(e) =
+                            preview.paint_images(f, body, &self.picker, over, &mut self.pixels)
+                    {
+                        report(f, e);
                     }
                 }
                 App::Image(_, media) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(task) = &media.opening {
+                        middle(
+                            f,
+                            body,
+                            body.y + body.height / 2,
+                            &task.status,
+                            p.ink,
+                            p.panel,
+                        );
+                        continue;
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(v) = &media.video {
                         let (bar, now, total) = v.timeline(body);
@@ -618,7 +657,9 @@ impl Desk {
                         }
                         let mut frame = body;
                         frame.height -= 1;
-                        media.draw(f, frame, &self.picker, over, &mut self.pixels)?;
+                        if let Err(e) = media.draw(f, frame, &self.picker, over, &mut self.pixels) {
+                            report(f, e);
+                        }
                         continue;
                     }
                     let label = format!(" −  +  Fit   {}% ", media.zoom.percent());
@@ -631,10 +672,15 @@ impl Desk {
                         p.accent,
                         p.panel,
                     );
-                    media.draw(f, body, &self.picker, over, &mut self.pixels)?
+                    if let Err(e) = media.draw(f, body, &self.picker, over, &mut self.pixels) {
+                        report(f, e);
+                    }
                 }
                 App::Terminal(sh) => {
-                    sh.resize(body.width, body.height)?;
+                    if let Err(e) = sh.resize(body.width, body.height) {
+                        report(f, e);
+                        continue;
+                    }
                     f.render_widget(
                         tui_term::widget::PseudoTerminal::new(sh.parser.screen())
                             .style(Style::default().fg(p.ink).bg(p.panel)),
@@ -837,26 +883,8 @@ impl Desk {
             self.thumbs.insert(loc, img);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if !jobs.is_empty() {
-            if self.thumbs.len() > 192 {
-                self.thumbs.clear()
-            }
-            jobs.truncate(64);
-            for loc in &jobs {
-                self.thumbs.insert(loc.clone(), None);
-            }
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                for loc in jobs {
-                    let img = crate::fs::Store(None)
-                        .read(&loc, 8 << 20)
-                        .and_then(media::picture)
-                        .map(|im| im.thumbnail(96, 54));
-                    if tx.send(Msg::Thumb(loc, img.ok())).is_err() {
-                        break;
-                    }
-                }
-            });
+        if let Err(e) = self.load_thumbnail(jobs) {
+            self.status = e.to_string();
         }
         if let Some(Drag::Select(start)) = self.drag
             && start != self.pointer

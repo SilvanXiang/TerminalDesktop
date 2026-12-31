@@ -2,11 +2,11 @@ use crate::{
     Msg,
     fs::{Location, Store},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, RgbImage};
 use ratatui::layout::Rect;
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -15,7 +15,82 @@ use std::{
         mpsc::SyncSender,
     },
     thread,
+    time::{Duration, Instant},
 };
+
+pub struct Opening {
+    cancel: Arc<AtomicBool>,
+    pub status: String,
+}
+
+impl Opening {
+    pub fn begin(
+        source: Location,
+        store: Store,
+        id: u64,
+        tx: SyncSender<Msg>,
+        slow: bool,
+    ) -> Result<Self> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        thread::Builder::new().spawn(move || {
+            let result = Video::prepare(&source, &store, id, tx.clone(), slow, &flag);
+            if !flag.load(Ordering::Relaxed) {
+                let _ = tx.send(Msg::VideoReady(id, result.map(Box::new)));
+            }
+        })?;
+        Ok(Self {
+            cancel,
+            status: "Opening video…  Esc cancel".into(),
+        })
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn probe_output(probe: Command, cancel: &AtomicBool, timeout: Duration) -> Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut child = match tokio::process::Command::from(probe)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let read = async {
+            let mut output = Vec::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .take((1 << 20) + 1)
+                .read_to_end(&mut output)
+                .await?;
+            ensure!(output.len() <= 1 << 20, "Video metadata exceeds 1 MiB");
+            Ok(child.wait().await?.success().then_some(output))
+        };
+        let deadline = Instant::now() + timeout;
+        let mut read = std::pin::pin!(read);
+        loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "Video opening cancelled");
+            ensure!(Instant::now() < deadline, "ffprobe timed out");
+            if let Ok(output) = tokio::time::timeout(Duration::from_millis(50), &mut read).await {
+                return output;
+            }
+        }
+    })
+}
 
 pub struct Video {
     source: PathBuf,
@@ -43,17 +118,23 @@ pub struct Frame {
 }
 
 impl Video {
-    pub fn new(
+    fn prepare(
         source: &Location,
         store: &Store,
         id: u64,
         tx: SyncSender<Msg>,
         slow: bool,
+        cancel: &AtomicBool,
     ) -> Result<Self> {
         // A seekable cache lets both decoders share the same SFTP download.
         let cache = if source.remote {
             let mut file = tempfile::NamedTempFile::new()?;
-            file.write_all(&store.read(source, 64 << 20)?)?;
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let downloaded = store.download(source, &mut file, 64 << 20, || {
+                cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+            });
+            ensure!(Instant::now() < deadline, "Video download timed out");
+            downloaded?;
             Some(file)
         } else {
             None
@@ -87,50 +168,42 @@ impl Video {
             "json",
         ]);
         player.input(&mut probe);
-        match probe.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
-            Ok(child) => {
-                let out = child.wait_with_output()?;
-                if out.status.success() {
-                    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-                    let streams = meta["streams"].as_array().context("No media streams")?;
-                    player.has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
-                    let stream = streams
-                        .iter()
-                        .find(|s| s["codec_type"] == "video")
-                        .context("No video stream")?;
-                    player.duration = [&meta["format"]["duration"], &stream["duration"]]
-                        .into_iter()
-                        .find_map(|s| {
-                            s.as_str()?
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|d| d.is_finite() && *d > 0.)
-                        });
-                    if let (Some(mut w), Some(mut h)) =
-                        (stream["width"].as_u64(), stream["height"].as_u64())
-                        && w > 0
-                        && h > 0
-                    {
-                        if stream["side_data_list"][0]["rotation"]
-                            .as_i64()
-                            .is_some_and(|r| r % 180 != 0)
-                        {
-                            std::mem::swap(&mut w, &mut h);
-                        }
-                        let scale = (player.size.0 as f64 / w as f64)
-                            .min(player.size.1 as f64 / h as f64)
-                            .min(1.);
-                        player.size = (
-                            (w as f64 * scale).round().max(1.) as u32,
-                            (h as f64 * scale).round().max(1.) as u32,
-                        );
-                    }
+        if let Some(out) = probe_output(probe, cancel, Duration::from_secs(15))? {
+            let meta: serde_json::Value = serde_json::from_slice(&out)?;
+            let streams = meta["streams"].as_array().context("No media streams")?;
+            player.has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+            let stream = streams
+                .iter()
+                .find(|s| s["codec_type"] == "video")
+                .context("No video stream")?;
+            player.duration = [&meta["format"]["duration"], &stream["duration"]]
+                .into_iter()
+                .find_map(|s| {
+                    s.as_str()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|d| d.is_finite() && *d > 0.)
+                });
+            if let (Some(mut w), Some(mut h)) =
+                (stream["width"].as_u64(), stream["height"].as_u64())
+                && w > 0
+                && h > 0
+            {
+                if stream["side_data_list"][0]["rotation"]
+                    .as_i64()
+                    .is_some_and(|r| r % 180 != 0)
+                {
+                    std::mem::swap(&mut w, &mut h);
                 }
+                let scale = (player.size.0 as f64 / w as f64)
+                    .min(player.size.1 as f64 / h as f64)
+                    .min(1.);
+                player.size = (
+                    (w as f64 * scale).round().max(1.) as u32,
+                    (h as f64 * scale).round().max(1.) as u32,
+                );
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
         }
-        player.start(0.)?;
         Ok(player)
     }
     fn input(&self, cmd: &mut Command) {
@@ -153,7 +226,7 @@ impl Video {
             let _ = c.wait();
         }
     }
-    fn start(&mut self, seconds: f64) -> Result<()> {
+    pub(crate) fn start(&mut self, seconds: f64) -> Result<()> {
         let (w, h) = self.size;
         let fps = self.fps;
         let start = seconds.max(0.).min(

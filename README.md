@@ -16,9 +16,9 @@ Terminal Desktop (TDesk) 是一个运行在终端里的轻量桌面。
 
 | 系统 | 下载 | 首次运行 |
 | --- | --- | --- |
-| Windows x64 | [tdesk.exe](https://github.com/SilvanXiang/TerminalDesktop/releases/download/v1.0.0/tdesk.exe) | `.\tdesk.exe` |
-| macOS（Apple 芯片） | [tdesk-macos-arm64](https://github.com/SilvanXiang/TerminalDesktop/releases/download/v1.0.0/tdesk-macos-arm64) | `chmod +x tdesk-macos-arm64 && ./tdesk-macos-arm64` |
-| Linux x86_64 | [tdesk-linux-x86_64](https://github.com/SilvanXiang/TerminalDesktop/releases/download/v1.0.0/tdesk-linux-x86_64) | `chmod +x tdesk-linux-x86_64 && ./tdesk-linux-x86_64` |
+| Windows x64 | [tdesk.exe](https://github.com/SilvanXiang/TerminalDesktop/releases/latest/download/tdesk.exe) | `.\tdesk.exe` |
+| macOS（Apple 芯片） | [tdesk-macos-arm64](https://github.com/SilvanXiang/TerminalDesktop/releases/latest/download/tdesk-macos-arm64) | `chmod +x tdesk-macos-arm64 && ./tdesk-macos-arm64` |
+| Linux x86_64 | [tdesk-linux-x86_64](https://github.com/SilvanXiang/TerminalDesktop/releases/latest/download/tdesk-linux-x86_64) | `chmod +x tdesk-linux-x86_64 && ./tdesk-linux-x86_64` |
 
 把可执行文件命名为 `tdesk`（Windows 下为 `tdesk.exe`），放到 `PATH` 中的任一目录，以后就能直接输入 `tdesk` 启动。
 
@@ -33,7 +33,7 @@ TDesk 的基本操作和常见的桌面环境一样。双击打开文件，右�
 
 **拖拽上传与右键回传**
 
-把本地文件直接拖进终端，就能上传到当前打开的远程目录。要把文件传回本机，选中一个或多个文件，右键点 **Send to my PC**，确认后即可在系统的下载文件夹里找到它们。
+把本地文件拖进终端，核对文件、目标主机和远程目录后，点击 **Upload** 或按 **Y** 确认上传。按回车或 Esc 取消。要把文件传回本机，选中一个或多个文件，右键点 **Send to my PC**，确认后即可在系统的下载文件夹里找到它们。
 
 ![将 studio.zip 上传到远程目录后，右键选择 Send to my PC](images/transfer.png)
 
