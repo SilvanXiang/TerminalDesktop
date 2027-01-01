@@ -6,7 +6,7 @@ Terminal Desktop (TDesk) is a lightweight desktop that runs in your terminal.
 
 TDesk gives you familiar desktop controls on machines that have no graphical desktop or lack the resources to run one smoothly. You can also work with a remote server through SSH alone, even if it has no video output.
 
-[![TDesk 1.1.0 with About centered over Files, video, an image and Markdown. Click to see the desktop without the dialog](screenshot.png)](images/tdesk-v1.1.0-rich-media.png)
+[![TDesk 1.1.0 with About centered over Files, video, an image and Markdown. Click to see the desktop without the dialog](images/desktop-about.png)](images/desktop.png)
 
 With SIXEL, TDesk can display images and video in the terminal and show finer details in file thumbnails.
 
@@ -29,12 +29,12 @@ To launch TDesk from anywhere, name the executable `tdesk` (`tdesk.exe` on Windo
   <tr>
     <td width="50%" valign="top">
       <p><strong>Quick Actions</strong></p>
-      <p><img src="images/quick.png" alt="The Quick Actions command list"></p>
+      <p><img src="images/quick-actions.png" alt="The Quick Actions command list"></p>
       Press <kbd>F6</kbd> and type <code>terminal</code> to open a shell, a filename to search open folders, or <code>= 12*12</code> to calculate a result.
     </td>
     <td width="50%" valign="top">
       <p><strong>Task Manager</strong></p>
-      <p><img src="images/tasks.png" alt="CPU usage over the last minute"></p>
+      <p><img src="images/task-manager.png" alt="CPU usage over the last minute"></p>
       Open <strong>tdesk → Task Manager</strong> to check processes and disk space. Use the arrow keys to switch between CPU, memory, network and disk activity graphs.
     </td>
   </tr>
@@ -58,7 +58,7 @@ To launch TDesk from anywhere, name the executable `tdesk` (`tdesk.exe` on Windo
     </td>
     <td width="50%" valign="top">
       <p><strong>Appearance and shortcuts</strong></p>
-      <p><img src="images/settings.png" alt="Theme, window controls and corner settings"></p>
+      <p><img src="images/appearance.png" alt="Theme, window controls and corner settings"></p>
       Open <strong>tdesk → Settings</strong> to choose from six themes, move window controls to either side or switch between rounded and square corners. Choose <strong>Shortcuts</strong> to reassign function keys. Press <kbd>Ctrl</kbd> + <kbd>F</kbd> to search settings.
     </td>
   </tr>

@@ -6,7 +6,7 @@ Terminal Desktop (TDesk) 是一个运行在终端里的轻量桌面。
 
 通过 TDesk，你可以在没有安装图形界面或难以运行图形界面的设备上，获得熟悉的桌面操作体验。即使远程服务器没有视频接口，也能仅通过 SSH 进行图形化操作。
 
-[![TDesk 1.1.0 的 About 窗口居中，四周是文件管理器、视频、图片和 Markdown 预览。点击查看无遮挡的桌面](screenshot.png)](images/tdesk-v1.1.0-rich-media.png)
+[![TDesk 1.1.0 的 About 窗口居中，四周是文件管理器、视频、图片和 Markdown 预览。点击查看无遮挡的桌面](images/desktop-about.png)](images/desktop.png)
 
 通过 SIXEL，TDesk 可以在终端里显示图片、播放视频，还能呈现更细腻的界面和文件缩略图。
 
@@ -29,12 +29,12 @@ Terminal Desktop (TDesk) 是一个运行在终端里的轻量桌面。
   <tr>
     <td width="50%" valign="top">
       <p><strong>快捷操作</strong></p>
-      <p><img src="images/quick.png" alt="快捷操作面板中的常用命令"></p>
+      <p><img src="images/quick-actions.png" alt="快捷操作面板中的常用命令"></p>
       按 <kbd>F6</kbd>，输入 <code>terminal</code> 打开终端，输入文件名搜索已打开的目录，或输入 <code>= 12*12</code> 算出结果。
     </td>
     <td width="50%" valign="top">
       <p><strong>任务管理器</strong></p>
-      <p><img src="images/tasks.png" alt="任务管理器显示最近一分钟的 CPU 使用率"></p>
+      <p><img src="images/task-manager.png" alt="任务管理器显示最近一分钟的 CPU 使用率"></p>
       在 <strong>tdesk → Task Manager</strong> 查看进程和磁盘空间。用方向键切换 CPU、内存、网络和磁盘读写曲线。
     </td>
   </tr>
@@ -58,7 +58,7 @@ Terminal Desktop (TDesk) 是一个运行在终端里的轻量桌面。
     </td>
     <td width="50%" valign="top">
       <p><strong>外观与快捷键</strong></p>
-      <p><img src="images/settings.png" alt="设置中的主题、窗口按钮位置和边框选项"></p>
+      <p><img src="images/appearance.png" alt="设置中的主题、窗口按钮位置和边框选项"></p>
       在 <strong>tdesk → Settings</strong> 切换六套配色，选择圆角或方角，把窗口按钮放在左侧或右侧。进入 <strong>Shortcuts</strong> 调整功能键，或按 <kbd>Ctrl</kbd> + <kbd>F</kbd> 搜索设置。
     </td>
   </tr>
