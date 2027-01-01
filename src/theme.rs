@@ -54,6 +54,7 @@ impl Theme {
             .find(|t| t.name().to_ascii_lowercase().replace(' ', "") == normalized)
             .ok_or_else(|| anyhow::anyhow!("Unknown theme {s} · run tdesk --themes"))
     }
+    #[cfg(target_arch = "wasm32")]
     pub fn next(self) -> Self {
         Self::ALL[(self as usize + 1) % Self::ALL.len()]
     }

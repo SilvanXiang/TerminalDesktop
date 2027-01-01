@@ -8,12 +8,19 @@ mod editor;
 mod fs;
 mod highlight;
 mod input;
+mod jobs;
 mod location;
 mod media;
+mod pair;
+mod platform;
 mod preview;
+mod quick;
 mod remote;
+mod settings;
 mod shell;
+mod tasks;
 mod theme;
+mod transfer;
 mod ui;
 mod video;
 mod zoom;
@@ -22,7 +29,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyEventKind, MouseEventKind,
+        Event,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -42,196 +49,26 @@ use std::{
 enum Msg {
     Input(std::io::Result<Event>),
     Output(u64, Vec<u8>),
+    ShellReady(u64, Result<shell::Pty>),
     ShellError(u64, std::io::Error),
     Ended(u64),
     Video(video::Frame),
+    Decoder(u64, std::sync::Weak<()>, Result<video::Decoder>),
     VideoReady(u64, Result<Box<video::Video>>),
-    Plugin(u64, Location, Result<App>),
+    Changed(Result<()>),
+    Loaded(u64, Result<App>),
+    Loading(u64, String),
     Progress(String),
-    Copied(Location, Result<usize>),
+    Copied(Location, Result<String>),
+    Conflict(Location, Option<fs::Stamp>),
     Archived(Location, Result<String>),
     AttachmentReady,
+    Metrics(u64, std::sync::Weak<()>, Box<tasks::Snapshot>),
     Directory(desk::Directory),
-    Restarted(Result<Box<Desk>>),
+    Connected(Result<remote::Connection>),
     Thumb(u64, Location, Option<image::DynamicImage>),
     FolderSize(u64, Result<u64>),
 }
-impl Desk {
-    fn handle(&mut self, event: Msg) -> Result<bool> {
-        match event {
-            Msg::Input(e) => match e? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    self.status.clear();
-                    self.key(k)?
-                }
-                Event::Mouse(m) => {
-                    if m.kind == MouseEventKind::Moved {
-                        let old = self.dock_close_at(self.pointer);
-                        self.pointer = (m.column, m.row).into();
-                        return Ok(old != self.dock_close_at(self.pointer));
-                    }
-                    if matches!(m.kind, MouseEventKind::Down(_)) {
-                        self.status.clear()
-                    }
-                    self.mouse(m)?
-                }
-                Event::Resize(w, h) => self.resize(w, h),
-                Event::Paste(s) => {
-                    if let Some(dir) = self.upload_target() {
-                        self.dialog = Some(dialog::Dialog::upload(
-                            dir,
-                            drop_files::paths(&s)?,
-                            self.store.0.as_ref().unwrap().profile.address.clone(),
-                        ));
-                        return Ok(true);
-                    }
-                    if let Some(form) = &mut self.dialog {
-                        if !self.connecting {
-                            form.paste(&s)
-                        }
-                        return Ok(true);
-                    }
-                    if self.confirm_quit || self.deleting.is_some() || self.tiling.is_some() {
-                        return Ok(false);
-                    }
-                    if let Some(field) = &mut self.address {
-                        field.insert(s.lines().next().unwrap_or(""));
-                        return Ok(true);
-                    }
-                    if let Some((_, value)) = &mut self.prompt {
-                        value.push_str(s.lines().next().unwrap_or(""));
-                        return Ok(true);
-                    }
-                    if self.chooser.is_some() {
-                        return Ok(false);
-                    }
-                    if let Some(i) = self.top() {
-                        match &mut self.wins[i].app {
-                            App::Files(b) => b.active().paste_find(&s),
-                            App::Text(_, editor) => editor.paste(&s)?,
-                            App::Terminal(sh) => sh.paste(s)?,
-                            _ => (),
-                        }
-                    }
-                }
-                _ => return Ok(false),
-            },
-            Msg::Output(id, bytes) => {
-                if let Some(w) = self.wins.iter_mut().find(|w| w.id == id)
-                    && let App::Terminal(sh) = &mut w.app
-                {
-                    sh.output(&bytes)?;
-                    return Ok(!w.hidden);
-                }
-            }
-            Msg::ShellError(id, e) => {
-                if self.wins.iter().any(|w| w.id == id) {
-                    bail!("Shell #{id} · {e}");
-                }
-                return Ok(false);
-            }
-            Msg::Ended(id) => {
-                self.wins.retain(|w| w.id != id);
-                if self
-                    .tiling
-                    .as_ref()
-                    .is_some_and(|picker| picker.ids.contains(&id))
-                {
-                    self.tiling = None;
-                }
-            }
-            Msg::VideoReady(id, result) => {
-                if let Some(w) = self.wins.iter_mut().find(|w| w.id == id)
-                    && let App::Image(_, m) = &mut w.app
-                {
-                    m.video_ready(result);
-                    return Ok(!w.hidden);
-                }
-                return Ok(false);
-            }
-            Msg::Video(frame) => {
-                if let Some(w) = self.wins.iter_mut().find(|w| w.id == frame.id)
-                    && let App::Image(_, m) = &mut w.app
-                {
-                    return Ok(m.update(frame)? && !w.hidden);
-                }
-                return Ok(false);
-            }
-            Msg::Plugin(session, loc, app) => {
-                if self.session != session {
-                    return Ok(false);
-                }
-                let app = app.map_err(|e| anyhow::anyhow!("Plugin · {} · {e:#}", loc.name()))?;
-                let background = self.dialog.is_some()
-                    || self.confirm_quit
-                    || self.deleting.is_some()
-                    || self.tiling.is_some()
-                    || self.chooser.is_some()
-                    || self.prompt.is_some()
-                    || self.drag.is_some()
-                    || self.address.is_some();
-                self.push(app);
-                self.wins.last_mut().unwrap().hidden = background;
-                self.status = if background {
-                    "Plugin ready · open from dock".into()
-                } else {
-                    String::new()
-                };
-            }
-            Msg::Directory(load) => return self.directory_ready(load),
-            Msg::Restarted(result) => {
-                self.connecting = false;
-                let mut fresh = result?;
-                fresh.plugins = std::mem::take(&mut self.plugins);
-                fresh.serial = self.serial + 1;
-                fresh.session = self.session + 1;
-                fresh.wins[0].id = fresh.serial;
-                fresh.pixels = std::mem::take(&mut self.pixels);
-                *self = *fresh;
-                if self.base.remote {
-                    self.refresh(&self.base.clone())?;
-                }
-            }
-            Msg::AttachmentReady => (),
-            Msg::Archived(dir, result) => {
-                self.copying = None;
-                self.transfer.clear();
-                self.refresh(&dir)?;
-                self.status = result?;
-            }
-            Msg::Progress(s) => self.transfer = s,
-            Msg::Copied(dir, result) => {
-                self.copying = None;
-                self.transfer.clear();
-                self.refresh(&dir)?;
-                self.status = format!("Copied {} file(s)", result?);
-            }
-            Msg::FolderSize(id, result) => {
-                if let Some(w) = self.wins.iter_mut().find(|w| w.id == id)
-                    && let App::Properties(_, info) = &mut w.app
-                {
-                    info.scan = None;
-                    info.size = Some(result?);
-                    return Ok(!w.hidden);
-                }
-                return Ok(false);
-            }
-            Msg::Thumb(session, loc, img) => {
-                if self.session != session {
-                    return Ok(false);
-                }
-                self.thumbnails.active = None;
-                if let Some(im) = img
-                    && let Some(slot) = self.thumbs.get_mut(&loc)
-                {
-                    *slot = Some(media::Media::still(im))
-                }
-            }
-        }
-        Ok(true)
-    }
-}
-
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -259,8 +96,8 @@ fn main() -> Result<()> {
         match s.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "TerminalDesktop {}\nUsage: tdesk [--remote user@host] [directory] [--theme NAME] [--themes] [--notices]\n       [--graphics auto|kitty|sixel|iterm2|blocks] [--cell 8x16]\nF1 help   F2 files   F3 shell   F4 tile   Ctrl+Q quit",
-                    env!("CARGO_PKG_VERSION")
+                    "TerminalDesktop {}\nUsage: tdesk [--remote user@host] [directory] [--theme NAME] [--themes] [--notices]\n       [--graphics auto|kitty|sixel|iterm2|blocks] [--cell 8x16]\n{}",
+                    env!("CARGO_PKG_VERSION"),settings::Preferences::load().unwrap_or_default().hint("F1 help   F2 files   F3 shell   F4 tile   F6 actions   F10 menu   Ctrl+Q quit")
                 );
                 return Ok(());
             }
@@ -339,6 +176,13 @@ fn main() -> Result<()> {
     }
     let (tx, rx) = mpsc::sync_channel(64);
     let (w, h) = terminal::size()?;
+    let (prefs, settings_error) = match settings::Preferences::load() {
+        Ok(prefs) => (prefs, None),
+        Err(error) => (
+            Default::default(),
+            Some(format!("Settings unavailable · {error:#}")),
+        ),
+    };
     let mut d = new_desk(
         base,
         store,
@@ -349,17 +193,23 @@ fn main() -> Result<()> {
             .as_deref()
             .map(theme::Theme::parse)
             .transpose()?
-            .unwrap_or_default(),
+            .unwrap_or(prefs.theme()),
     )?;
-    if d.base.remote {
-        d.refresh(&d.base.clone())?;
+    d.apps.settings.prefs = prefs;
+    if let Some(error) = settings_error {
+        d.status = error;
+    } else {
+        d.status = d.apps.settings.prefs.hint("F6 Quick Actions   F1 Help");
+    }
+    if d.connection.base.remote {
+        d.refresh(&d.connection.base.clone())?;
     }
     let dir = env::var_os("TDESK_PLUGIN_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| env::home_dir().map(|h| h.join(".config/tdesk/plugins")));
     if let Some(dir) = dir {
         match apps::Plugin::discover(&dir) {
-            Ok(plugins) => d.plugins = plugins,
+            Ok(plugins) => d.apps.plugins = plugins,
             Err(e) => d.status = format!("Plugins disabled · {e:#}"),
         }
     }
@@ -414,15 +264,15 @@ fn main() -> Result<()> {
             );
             let mut state = Ok(());
             term.draw(|f| {
-                if d.area != f.area() {
+                if d.wm.area != f.area() {
                     d.resize(f.area().width, f.area().height)
                 }
                 state = d
                     .draw(f)
-                    .and_then(|_| Ok(d.pixels.erase(f.area(), &mut stdout().lock())?));
+                    .and_then(|_| Ok(d.render.pixels.erase(f.area(), &mut stdout().lock())?));
             })?;
             state?;
-            d.pixels.paint(&mut stdout().lock())?;
+            d.render.pixels.paint(&mut stdout().lock())?;
         }
         dirty = false;
         let first = rx.recv()?;

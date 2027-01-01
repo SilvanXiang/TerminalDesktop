@@ -52,7 +52,8 @@ impl Icon {
         }
         match crate::apps::extension(&e.name).as_str() {
             "md" | "markdown" | "mdown" => Markdown,
-            "pdf" | "epub" | "doc" | "docx" | "docm" | "odt" | "rtf" => Book,
+            "pdf" | "epub" | "doc" | "odt" | "rtf" => Book,
+            ext if crate::apps::word_document(ext) => Book,
             "rs" | "go" | "c" | "h" | "cpp" | "hpp" | "java" | "js" | "ts" | "py" | "jsx"
             | "tsx" | "lua" | "css" | "html" | "sh" | "ps1" | "cs" | "tex" => Code,
             "zip" | "7z" | "rar" | "gz" | "xz" | "tar" | "bz2" | "zst" => Archive,
@@ -62,7 +63,7 @@ impl Icon {
             "csv" | "xls" | "xlsx" | "ods" | "tsv" => Sheet,
             "exe" | "app" | "com" | "bat" | "msi" | "cmd" | "jar" => Program,
             "mp3" | "flac" | "aac" | "ogg" | "wav" | "m4a" => Audio,
-            "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" => Video,
+            ext if crate::apps::video(ext) => Video,
             _ if crate::apps::photo(&e.name) => Image,
             _ => Text,
         }

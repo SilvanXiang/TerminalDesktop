@@ -26,6 +26,8 @@ To launch TDesk from anywhere, name the executable `tdesk` (`tdesk.exe` on Windo
 
 Double-click a file to open it, right-click for a menu, or drag a window by its title bar. To select several files, start dragging from empty space.
 
+Press **F6** for Quick Actions. Type `terminal` to open a shell, a filename to search open folders, or `= 12*12` to calculate a result. In the **tdesk** menu, open **Task Manager** to check processes, performance and storage, or **Settings** to change the theme, window controls and shortcuts.
+
 | Video preview | Archives |
 | --- | --- |
 | ![A video playing in the terminal with a seek bar](images/video.png) | ![Creating an archive from four selected files](images/archive.png) |
@@ -51,7 +53,9 @@ You can also install TDesk locally. The server only needs SSH and SFTP.
 2. Open **Remote** in the top bar. Enter `user@host` or `user@host:port` in **Address**.
 3. Enter your password in **Password** or the absolute path to your local SSH private key in **Private key**. Leave the key field blank to use your default key or SSH agent. Click **Connect** to open the remote folder.
 
-TDesk remembers your address and key path for next time. Choose **Remote → Local** and confirm to disconnect and return to your local desktop.
+After connecting, you can keep local and remote folders side by side. Press **F7** to toggle split view and **Tab** to switch panes. Drag files or folders across and confirm the transfer. If a name is taken, skip it, choose an automatic rename or overwrite the file where supported. Open **tdesk → Transfers** to check progress or retry a failed transfer.
+
+TDesk remembers your address and key path for next time. Choose **Remote → Local** and confirm to disconnect.
 
 If you already use SSH keys, you can also connect from the command line.
 

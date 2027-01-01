@@ -15,12 +15,34 @@ use std::{
 use crate::Msg;
 
 pub struct Shell {
+    pub remote: bool,
     pub parser: vt100::Parser,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _owner: Arc<()>,
+    pub pty: Option<Pty>,
     writer: InputQueue,
 }
 
+pub struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    #[cfg(windows)]
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    #[cfg(unix)]
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+}
+impl Drop for Pty {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = self.killer.kill();
+        #[cfg(unix)]
+        if let Some(mut child) = self.child.take() {
+            // portable-pty waits for SIGHUP before escalating on Unix.
+            thread::spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
 struct InputQueue {
     tx: SyncSender<String>,
     bytes: Arc<AtomicUsize>,
@@ -29,13 +51,21 @@ struct InputQueue {
 impl InputQueue {
     const LIMIT: usize = 2 << 20;
 
-    fn new(mut writer: impl Write + Send + 'static, id: u64, events: SyncSender<Msg>) -> Self {
+    fn channel() -> (Self, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::sync_channel::<String>(128);
         let queue = Self {
             tx,
             bytes: Arc::default(),
         };
-        let bytes = queue.bytes.clone();
+        (queue, rx)
+    }
+    fn drain(
+        rx: mpsc::Receiver<String>,
+        bytes: Arc<AtomicUsize>,
+        mut writer: impl Write + Send + 'static,
+        id: u64,
+        events: SyncSender<Msg>,
+    ) {
         thread::spawn(move || {
             for data in rx {
                 let result = writer
@@ -48,7 +78,6 @@ impl InputQueue {
                 }
             }
         });
-        queue
     }
 
     fn enqueue(&self, data: String) -> Result<()> {
@@ -86,10 +115,45 @@ fn paste_input(screen: &vt100::Screen, text: String) -> Result<String> {
 impl Shell {
     pub fn spawn(
         id: u64,
+        cwd: std::path::PathBuf,
+        host: Option<crate::remote::Profile>,
+        tx: SyncSender<Msg>,
+        workers: &crate::jobs::Workers,
+    ) -> Result<Self> {
+        let owner = Arc::new(());
+        let (writer, rx) = InputQueue::channel();
+        let bytes = writer.bytes.clone();
+        let remote = host.is_some();
+        let events = tx.clone();
+        workers.submit(
+            &owner,
+            std::time::Duration::from_secs(30),
+            move |task| {
+                let (pty, input) = Pty::open(id, &cwd, host.as_ref(), events.clone())?;
+                task.check()?;
+                InputQueue::drain(rx, bytes, input, id, events);
+                Ok(pty)
+            },
+            move |result| {
+                let _ = tx.send(Msg::ShellReady(id, result));
+            },
+        )?;
+        Ok(Self {
+            remote,
+            parser: vt100::Parser::new(20, 70, 1000),
+            pty: None,
+            _owner: owner,
+            writer,
+        })
+    }
+}
+impl Pty {
+    fn open(
+        id: u64,
         cwd: &Path,
         host: Option<&crate::remote::Profile>,
         tx: SyncSender<Msg>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Box<dyn Write + Send>)> {
         let pair = native_pty_system().openpty(PtySize {
             rows: 20,
             cols: 70,
@@ -108,10 +172,22 @@ impl Shell {
             cmd
         };
         cmd.env("TERM", "xterm-256color");
+        let mut reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader()?;
-        let writer = InputQueue::new(pair.master.take_writer()?, id, tx.clone());
+        #[cfg(windows)]
+        let killer = {
+            // ConPTY may keep the output pipe open after the last shell exits.
+            let killer = child.clone_killer();
+            let events = tx.clone();
+            thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+                let _ = events.send(Msg::Ended(id));
+            });
+            killer
+        };
         thread::spawn(move || {
             let mut buf = [0; 8192];
             while let Ok(n) = reader.read(&mut buf) {
@@ -119,15 +195,22 @@ impl Shell {
                     break;
                 }
             }
+            #[cfg(unix)]
             let _ = tx.send(Msg::Ended(id));
         });
-        Ok(Self {
-            parser: vt100::Parser::new(20, 70, 1000),
-            master: pair.master,
-            child,
+        Ok((
+            Self {
+                master: pair.master,
+                #[cfg(windows)]
+                killer,
+                #[cfg(unix)]
+                child: Some(child),
+            },
             writer,
-        })
+        ))
     }
+}
+impl Shell {
     pub fn output(&mut self, bytes: &[u8]) -> Result<()> {
         self.parser.process(bytes);
         if bytes.windows(4).any(|q| q == b"\x1b[6n") {
@@ -138,8 +221,10 @@ impl Shell {
         Ok(())
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        if self.parser.screen().size() != (rows, cols) {
-            self.master.resize(PtySize {
+        if let Some(pty) = &self.pty
+            && self.parser.screen().size() != (rows, cols)
+        {
+            pty.master.resize(PtySize {
                 rows,
                 cols,
                 ..Default::default()
@@ -177,11 +262,5 @@ impl Shell {
             .to_owned(),
         };
         self.writer.enqueue(s)
-    }
-}
-impl Drop for Shell {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

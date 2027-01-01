@@ -46,7 +46,13 @@ pub(super) struct Images {
     pending: Vec<(usize, usize)>,
     relayout: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    loading: Option<(usize, std::sync::mpsc::Receiver<Option<DynamicImage>>)>,
+    loading: Option<Attachment>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+struct Attachment {
+    index: usize,
+    rx: std::sync::mpsc::Receiver<Option<DynamicImage>>,
+    _owner: std::sync::Arc<()>,
 }
 const MAX_IMAGES: usize = 128;
 const MAX_LINK: usize = 4096;
@@ -79,7 +85,13 @@ fn picture(link: &str, wiki: bool) -> Option<Picture> {
     })
 }
 impl Picture {
-    fn read(target: &str, wiki: bool, note: &Location, store: &Store) -> Result<DynamicImage> {
+    fn read(
+        target: &str,
+        wiki: bool,
+        note: &Location,
+        store: &Store,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<DynamicImage> {
         let dir = note
             .parent()
             .ok_or_else(|| anyhow::anyhow!("Missing note folder"))?;
@@ -110,11 +122,17 @@ impl Picture {
             }
         }
         for candidate in options {
+            check()?;
             let Ok(path) = canonical(&candidate) else {
                 continue;
             };
             ensure!(path.starts_with(&root), "Image outside note folder");
+            #[cfg(target_arch = "wasm32")]
             let bytes = store.read(&path, 8 << 20)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let bytes = store.prefix_until(&path, (8 << 20) + 1, |_| check())?;
+            ensure!(bytes.len() <= 8 << 20, "Attachment exceeds 8 MiB");
+            check()?;
             let img = media::picture(bytes)?;
             return Ok(if img.width() > 1400 || img.height() > 1400 {
                 img.thumbnail(1400, 1400)
@@ -255,10 +273,10 @@ impl Images {
                     }
                     let pic = &mut self.pictures[idx];
                     if pic.size.is_none() && !pic.failed {
-                        if note.remote || !visible.contains(&rows.len()) {
+                        if !cfg!(target_arch = "wasm32") || !visible.contains(&rows.len()) {
                             self.pending.push((rows.len() + height, idx))
                         } else {
-                            match Picture::read(&pic.target, pic.wiki, note, store) {
+                            match Picture::read(&pic.target, pic.wiki, note, store, || Ok(())) {
                                 Ok(img) => {
                                     pic.size = Some((img.width(), img.height()));
                                     pic.full = Some(img);
@@ -325,7 +343,7 @@ impl Preview {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((index, rx)) = &images.loading {
+        if let Some(Attachment { index, rx, .. }) = &images.loading {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => (),
                 result => {
@@ -344,7 +362,7 @@ impl Preview {
         if images.relayout
             || self.theme != theme
             || self.width != area.width
-            || (!note.remote
+            || (cfg!(target_arch = "wasm32")
                 && images
                     .pending
                     .iter()
@@ -381,8 +399,8 @@ impl Preview {
                         pic.full = None;
                     }
                 }
-            } else if !note.remote && pic.full.is_none() && !pic.failed {
-                match Picture::read(&pic.target, pic.wiki, note, store) {
+            } else if cfg!(target_arch = "wasm32") && pic.full.is_none() && !pic.failed {
+                match Picture::read(&pic.target, pic.wiki, note, store, || Ok(())) {
                     Ok(img) => pic.full = Some(img),
                     Err(_) => pic.failed = true,
                 }
@@ -397,13 +415,14 @@ impl Preview {
         note: &Location,
         store: &Store,
         body: Rect,
+        workers: &crate::jobs::Workers,
         tx: &std::sync::mpsc::SyncSender<crate::Msg>,
-    ) {
+    ) -> Result<()> {
         let Some(images) = self.images.as_mut() else {
-            return;
+            return Ok(());
         };
         if images.loading.is_some() {
-            return;
+            return Ok(());
         }
         let end = self.top + body.height as usize - 1;
         let index = images
@@ -421,18 +440,32 @@ impl Preview {
                     .find(|(row, _)| (self.top..end).contains(row))
                     .map(|&(_, i)| i)
             });
-        let Some(index) = index else { return };
+        let Some(index) = index else { return Ok(()) };
         let pic = &images.pictures[index];
         let (target, wiki) = (pic.target.clone(), pic.wiki);
         let (note, store, tx) = (note.clone(), store.clone(), tx.clone());
         let (send, rx) = std::sync::mpsc::sync_channel(1);
-        images.loading = Some((index, rx));
-        std::thread::spawn(move || {
-            let img = Picture::read(&target, wiki, &note, &store).ok();
-            if send.send(img).is_ok() {
-                let _ = tx.send(crate::Msg::AttachmentReady);
-            }
+        let owner = std::sync::Arc::new(());
+        workers.submit(
+            &owner,
+            std::time::Duration::from_secs(60),
+            move |task| {
+                let image = Picture::read(&target, wiki, &note, &store, || task.check())?;
+                task.check()?;
+                Ok(image)
+            },
+            move |result| {
+                if send.send(result.ok()).is_ok() {
+                    let _ = tx.send(crate::Msg::AttachmentReady);
+                }
+            },
+        )?;
+        images.loading = Some(Attachment {
+            index,
+            rx,
+            _owner: owner,
         });
+        Ok(())
     }
     pub fn paint_images(
         &mut self,

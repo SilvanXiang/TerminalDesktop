@@ -1,6 +1,5 @@
 use crate::{
-    Msg,
-    desk::{App, Desk, Window, new_desk},
+    desk::{Action, App, Desk},
     fs::{Location, Remote, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -188,83 +187,167 @@ mod vault {
     }
 }
 
-impl Desk {
-    pub fn restart(&mut self, profile: Option<Profile>) -> Result<()> {
+pub struct Connection {
+    pub remote: Arc<Remote>,
+    pub home: Location,
+    pub warning: String,
+}
+use crate::desk::{Overlay, Session};
+impl Connection {
+    pub(crate) fn open(profile: Profile, reconnect: bool) -> Result<Self> {
+        let remote = Remote::connect(profile.clone())?;
+        let home = Location {
+            remote: true,
+            path: remote.home(".")?,
+        };
+        let warning = if reconnect {
+            String::new()
+        } else {
+            match profile.save() {
+                Ok(()) => String::new(),
+                Err(e) => format!("Connected · could not save profile: {e}"),
+            }
+        };
+        Ok(Connection {
+            remote: Arc::new(remote),
+            home,
+            warning,
+        })
+    }
+}
+impl Session {
+    pub fn ensure_ready(&self) -> Result<()> {
         ensure!(
-            !self.wins.iter().any(Window::dirty),
-            "Save or discard edits before switching desktops"
+            !self.connecting() || self.host().is_none(),
+            "Reconnecting · wait for SSH"
         );
-        ensure!(
-            self.copying.is_none(),
-            "Transfer in progress · F12 to cancel"
-        );
-        let (tx, picker, area, theme) =
-            (self.tx.clone(), self.picker.clone(), self.area, self.theme);
-        self.connecting = true;
-        std::thread::spawn(move || {
-            let start = || -> Result<Box<Desk>> {
-                let (store, base) = if let Some(settings) = profile.as_ref() {
-                    let remote = Remote::connect(settings.clone())?;
-                    let base = Location {
-                        remote: true,
-                        path: remote.home(".")?,
-                    };
-                    (Store(Some(Arc::new(remote))), base)
-                } else {
-                    (
-                        Store(None),
-                        Location {
-                            remote: false,
-                            path: env::current_dir()?,
-                        },
-                    )
-                };
-                let mut next = new_desk(base, store, tx.clone(), picker, area, theme)?;
-                if let Some(settings) = profile
-                    && let Err(err) = settings.save()
-                {
-                    next.status = format!("Connected · could not save profile: {err}");
-                }
-                Ok(Box::new(next))
-            };
-            let _ = tx.send(Msg::Restarted(start()));
-        });
         Ok(())
     }
-    pub fn copy_path(&mut self) -> Result<()> {
-        let App::Properties(loc, _) = &self.wins[self.top().unwrap()].app else {
-            unreachable!()
-        };
-        self.clip = loc.address();
-        #[cfg(windows)]
-        clipboard_win::set_clipboard_string(&self.clip)
-            .map_err(|e| anyhow::anyhow!("Clipboard: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::{
-                io::Write,
-                process::{Command, Stdio},
-            };
-            let (cmd, args) = if cfg!(target_os = "macos") {
-                ("pbcopy", vec![])
-            } else if env::var_os("WAYLAND_DISPLAY").is_some() {
-                ("wl-copy", vec![])
-            } else {
-                ("xclip", vec!["-selection", "clipboard"])
-            };
-            let mut child = Command::new(cmd)
-                .args(args)
-                .stdin(Stdio::piped())
-                .spawn()
-                .with_context(|| format!("Copied in TDesk · install {cmd} for system clipboard"))?;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(self.clip.as_bytes())?;
-            ensure!(child.wait()?.success(), "Copied in TDesk · {cmd} failed");
+    fn replace(&mut self, store: Store, base: Location) {
+        self.store = store;
+        self.base = base;
+        self.generation += 1;
+    }
+}
+
+impl Desk {
+    pub fn connect(&mut self, profile: Profile) -> Result<()> {
+        ensure!(self.connection.host().is_none(), "Already connected");
+        self.connection
+            .begin_connection(profile, false, self.tx.clone())
+    }
+    pub fn reconnect(&mut self) -> Result<()> {
+        self.files.ensure_idle()?;
+        let remote = self.connection.store.0.as_ref().context("No SSH session")?;
+        self.connection
+            .begin_connection(remote.profile.clone(), true, self.tx.clone())
+    }
+    pub fn attach(&mut self, c: Connection) -> Result<()> {
+        if let Some(host) = self.connection.host() {
+            ensure!(
+                host == c.remote.profile.address,
+                "Cannot switch servers with open windows"
+            );
+            return self.resume_session(c.remote);
         }
-        self.status = "Path copied".into();
+        self.overlay = Overlay::None;
+        let local_base = self.connection.base.clone();
+        self.connection.replace(Store(Some(c.remote)), c.home);
+        self.clear_session_images();
+        self.status = c.warning;
+        let local = self
+            .wm
+            .wins
+            .iter()
+            .rev()
+            .find(|w| !w.hidden && matches!(&w.app,App::Files(b) if !b.tab().dir.remote))
+            .map(|w| w.id);
+        if let Err(err) = self.open_files(self.connection.base.clone()) {
+            self.connection.replace(Store(None), local_base);
+            return Err(err);
+        }
+        if let Some(left) = local {
+            self.wm.pair_files(left, self.wm.serial);
+        }
+        Ok(())
+    }
+    // Never replay writes after a dropped acknowledgement. Refresh listings
+    // and retain editor snapshots for the next explicit save comparison.
+    fn resume_session(&mut self, remote: Arc<Remote>) -> Result<()> {
+        self.connection
+            .replace(Store(Some(remote)), self.connection.base.clone());
+        self.clear_session_images();
+        self.overlay = Overlay::None;
+        let mut dirs = std::collections::HashSet::new();
+        for i in (0..self.wm.wins.len()).rev() {
+            let app = &mut self.wm.wins[i].app;
+            if !app.remote() {
+                continue;
+            }
+            match app {
+                App::Files(b) => {
+                    for tab in &mut b.tabs {
+                        tab.loading = None;
+                        dirs.insert(tab.dir.clone());
+                    }
+                }
+                App::Text(_, editor) => {
+                    if let Some(preview) = &mut editor.preview {
+                        preview.reset_attachments()
+                    }
+                }
+                App::Loading(..) | App::Properties(..) => self.remove_window(i),
+                App::Image(_, media) if media.opening.is_some() => self.remove_window(i),
+                _ => (),
+            }
+        }
+        self.status = "SFTP reconnected · no writes retried".into();
+        let mut failed = None;
+        for dir in dirs {
+            if let Err(e) = self.refresh(&dir) {
+                failed = Some(e);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e.context("Connected · some folders need refreshing"));
+        }
+        Ok(())
+    }
+    fn clear_session_images(&mut self) {
+        self.render.thumbnails = Default::default();
+        self.render
+            .thumbs
+            .retain(|loc, v| !loc.remote && v.is_some());
+    }
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.files.ensure_idle()?;
+        self.connection.ensure_ready()?;
+        ensure!(
+            !self
+                .wm
+                .wins
+                .iter()
+                .any(|w| matches!(&w.app,App::Text(l,_) if l.remote && w.dirty())),
+            "Save remote edits before disconnecting"
+        );
+        let local = Location {
+            remote: false,
+            path: env::current_dir()?,
+        };
+        self.overlay = Overlay::None;
+        self.files.queue.clear_remote();
+        self.files.clipboard.retain(|l| !l.remote);
+        self.clear_session_images();
+        self.connection.replace(Store(None), local);
+        for i in (0..self.wm.wins.len()).rev() {
+            if self.wm.wins[i].app.remote() {
+                self.remove_window(i);
+            }
+        }
+        if self.wm.top().is_none() {
+            self.action(Action::New)?
+        }
+        self.status = "Disconnected".into();
         Ok(())
     }
 }

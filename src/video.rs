@@ -95,12 +95,12 @@ fn probe_output(probe: Command, cancel: &AtomicBool, timeout: Duration) -> Resul
 pub struct Video {
     source: PathBuf,
     _cache: Option<tempfile::NamedTempFile>,
-    audio: Option<Child>,
+    request: Arc<()>,
+    decoder: Option<Decoder>,
     has_audio: bool,
     pub audio_error: bool,
     id: u64,
     tx: SyncSender<Msg>,
-    child: Option<Child>,
     pending: Arc<AtomicBool>,
     fps: u32,
     pub size: (u32, u32),
@@ -110,6 +110,26 @@ pub struct Video {
     pub ended: bool,
 }
 
+pub struct Decoder {
+    video: Option<Child>,
+    audio: Option<Child>,
+}
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // Signal immediately, but never wait for a decoder on the event thread.
+        let mut children = [self.video.take(), self.audio.take()];
+        for child in children.iter_mut().flatten() {
+            let _ = child.kill();
+        }
+        if children.iter().any(Option::is_some) {
+            thread::spawn(move || {
+                for mut child in children.into_iter().flatten() {
+                    let _ = child.wait();
+                }
+            });
+        }
+    }
+}
 pub struct Frame {
     pub id: u64,
     stream: Arc<AtomicBool>,
@@ -144,12 +164,12 @@ impl Video {
                 .as_ref()
                 .map_or_else(|| source.path.clone(), |f| f.path().to_owned()),
             _cache: cache,
-            audio: None,
+            request: Arc::new(()),
+            decoder: None,
             has_audio: false,
             audio_error: false,
             id,
             tx,
-            child: None,
             pending: Arc::default(),
             fps: if slow { 8 } else { 24 },
             size: if slow { (320, 180) } else { (800, 450) },
@@ -211,22 +231,12 @@ impl Video {
             .arg(&self.source)
             .stdin(Stdio::null());
     }
-    fn stop_audio(&mut self) {
-        if let Some(mut audio) = self.audio.take() {
-            let _ = audio.kill();
-            let _ = audio.wait();
-        }
-    }
     fn stop(&mut self) {
-        // An old decoder can still have a frame in the UI queue after seeking.
+        self.request = Arc::new(());
         self.pending = Arc::default();
-        self.stop_audio();
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.decoder = None;
     }
-    pub(crate) fn start(&mut self, seconds: f64) -> Result<()> {
+    pub(crate) fn start(&mut self, seconds: f64, workers: &crate::jobs::Workers) -> Result<()> {
         let (w, h) = self.size;
         let fps = self.fps;
         let start = seconds.max(0.).min(
@@ -251,18 +261,7 @@ impl Video {
         cmd.args([
             "-map", "0:v:0", "-an", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
         ]);
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Install ffmpeg for video playback")?;
-        let mut out = child.stdout.take().unwrap();
-        self.stop();
-        self.child = Some(child);
-        self.position = start;
-        self.ended = false;
-        self.audio_error = false;
-        if self.has_audio && !self.paused {
+        let audio = if self.has_audio && !self.paused {
             let mut audio = Command::new("ffplay");
             audio
                 .args(["-nodisp", "-vn", "-autoexit", "-loglevel", "error", "-ss"])
@@ -272,11 +271,62 @@ impl Video {
                 audio.arg("-af").arg(format!("atrim=start={start:.3}"));
             }
             self.input(&mut audio);
-            match audio.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                Ok(child) => self.audio = Some(child),
-                Err(_) => self.audio_error = true,
-            }
+            Some(audio)
+        } else {
+            None
+        };
+        let owner = Arc::new(());
+        let request = Arc::downgrade(&owner);
+        let tx = self.tx.clone();
+        let id = self.id;
+        workers.submit(
+            &owner,
+            Duration::from_secs(20),
+            move |task| {
+                let video = cmd
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("Install ffmpeg for video playback")?;
+                let mut decoder = Decoder {
+                    video: Some(video),
+                    audio: None,
+                };
+                task.check()?;
+                if let Some(mut cmd) = audio {
+                    decoder.audio = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+                }
+                task.check()?;
+                Ok(decoder)
+            },
+            move |result| {
+                let _ = tx.send(Msg::Decoder(id, request, result));
+            },
+        )?;
+        self.stop();
+        self.request = owner;
+        self.position = start;
+        self.ended = false;
+        self.audio_error = false;
+        Ok(())
+    }
+    pub fn ready(&mut self, request: std::sync::Weak<()>, result: Result<Decoder>) -> Result<bool> {
+        if !request.ptr_eq(&Arc::downgrade(&self.request)) {
+            return Ok(false);
         }
+        let mut decoder = match result {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                self.paused = true;
+                return Err(err);
+            }
+        };
+        let mut out = decoder.video.as_mut().unwrap().stdout.take().unwrap();
+        self.audio_error = self.has_audio && !self.paused && decoder.audio.is_none();
+        self.decoder = Some(decoder);
+        let (w, h) = self.size;
+        let fps = self.fps;
+        let start = self.position;
         let stream = self.pending.clone();
         let tx = self.tx.clone();
         let id = self.id;
@@ -309,7 +359,7 @@ impl Video {
                 time: start + index as f64 / fps as f64,
             }));
         });
-        Ok(())
+        Ok(true)
     }
     pub fn receive(&mut self, frame: &Frame) -> Result<bool> {
         if !Arc::ptr_eq(&self.pending, &frame.stream) {
@@ -318,17 +368,37 @@ impl Video {
         self.pending.store(false, Ordering::Release);
         if frame.image.is_some() {
             self.position = frame.time;
-            if let Some(audio) = &mut self.audio
+            let decoder = self.decoder.as_mut().unwrap();
+            if let Some(audio) = &mut decoder.audio
                 && let Some(status) = audio.try_wait()?
             {
                 self.audio_error =
                     !status.success() || frame.time < 0.1 && self.duration.is_some_and(|d| d > 1.);
-                self.audio = None;
+                decoder.audio = None;
             }
         } else {
-            self.stop_audio();
-            let status = self.child.take().unwrap().wait()?;
-            anyhow::ensure!(status.success(), "FFmpeg could not decode this video");
+            let mut decoder = self.decoder.take().unwrap();
+            let mut child = decoder.video.take().unwrap();
+            let tx = self.tx.clone();
+            let id = self.id;
+            let request = Arc::downgrade(&self.request);
+            thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(2);
+                let result = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => return,
+                        Ok(Some(_)) => break anyhow::anyhow!("FFmpeg could not decode this video"),
+                        Err(err) => break err.into(),
+                        Ok(None) if Instant::now() >= until => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break anyhow::anyhow!("FFmpeg did not exit");
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    }
+                };
+                let _ = tx.send(Msg::Decoder(id, request, Err(result)));
+            });
             if !self.paused {
                 self.position = self.duration.unwrap_or(frame.time);
                 self.paused = true;
@@ -337,18 +407,18 @@ impl Video {
         }
         Ok(true)
     }
-    pub fn toggle(&mut self) -> Result<()> {
+    pub fn toggle(&mut self, workers: &crate::jobs::Workers) -> Result<()> {
         if self.paused {
             self.paused = false;
-            self.start(if self.ended { 0. } else { self.position })?;
+            if let Err(err) = self.start(if self.ended { 0. } else { self.position }, workers) {
+                self.paused = true;
+                return Err(err);
+            }
         } else {
             self.stop();
             self.paused = true;
         }
         Ok(())
-    }
-    pub fn seek(&mut self, seconds: f64) -> Result<()> {
-        self.start(seconds)
     }
     pub fn timeline(&self, r: Rect) -> (Rect, String, String) {
         fn time(s: f64) -> String {
@@ -364,10 +434,5 @@ impl Video {
         let x = r.x + 5 + now.len() as u16;
         let width = (r.right() - x).saturating_sub(total.len() as u16 + 2);
         (Rect::new(x, r.bottom() - 1, width, 1), now, total)
-    }
-}
-impl Drop for Video {
-    fn drop(&mut self) {
-        self.stop();
     }
 }

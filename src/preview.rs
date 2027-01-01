@@ -37,6 +37,11 @@ impl Preview {
             theme: Theme::default(),
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reset_attachments(&mut self) {
+        self.images = None;
+        self.width = 0;
+    }
     pub fn scroll(&mut self, key: KeyCode, h: u16) {
         use KeyCode::*;
         let max = self.rows.len().saturating_sub(h as usize);
@@ -73,7 +78,7 @@ impl Preview {
             " Preview  {}/{}   Ctrl+P {}   Ctrl+F Find",
             self.top + 1,
             self.rows.len().max(1),
-            if matches!(ext, "docx" | "docm") {
+            if crate::apps::word_document(ext) {
                 "Text"
             } else {
                 "Edit"
@@ -364,7 +369,7 @@ pub(crate) fn render(source: &str, ext: &str, width: usize, theme: Theme) -> Vec
     let palette = theme.palette();
     let accent = Style::default().fg(palette.accent);
     let code = Style::default().fg(palette.gold);
-    if matches!(ext, "docx" | "docm") {
+    if crate::apps::word_document(ext) {
         page.write(source, Style::default());
         page.flush();
         return page.rows;

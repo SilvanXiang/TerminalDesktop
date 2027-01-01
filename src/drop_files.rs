@@ -4,19 +4,13 @@ use std::path::PathBuf;
 
 impl Desk {
     pub fn upload_target(&self) -> Option<Location> {
-        if self.store.0.is_none()
-            || self.address.is_some()
-            || self.prompt.is_some()
-            || self.dialog.is_some()
-            || self.confirm_quit
-            || self.deleting.is_some()
-            || self.tiling.is_some()
-            || self.menu.is_some()
-            || self.chooser.is_some()
+        if !self.overlay.idle()
+            || self.interaction.bar_focus.is_some()
+            || self.connection.store.0.is_none()
         {
             return None;
         }
-        let App::Files(b) = &self.wins[self.top()?].app else {
+        let App::Files(b) = &self.wm.wins[self.wm.top()?].app else {
             return None;
         };
         let t = b.tab();
@@ -46,7 +40,7 @@ pub fn paths(text: &str) -> Result<Vec<Location>> {
             token.replace("\\ ", " ")
         });
         ensure!(
-            path.is_absolute() && path.is_file(),
+            path.is_absolute() && (path.is_file() || path.is_dir()),
             "Drop local files using absolute paths"
         );
         files.push(Location {

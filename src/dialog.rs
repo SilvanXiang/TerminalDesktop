@@ -1,3 +1,4 @@
+use crate::desk::Overlay;
 use crate::{
     desk::{Action, Desk, Tab},
     fs::Location,
@@ -41,6 +42,13 @@ pub struct Dialog {
 const FORMATS: [&str; 3] = ["zip", "rar", "7z"];
 
 impl Dialog {
+    pub fn download(dir: Location, files: Vec<Location>) -> Self {
+        Self {
+            task: Task::Download { dir, files },
+            fields: Vec::new(),
+            active: None,
+        }
+    }
     pub fn upload(dir: Location, files: Vec<Location>, host: String) -> Self {
         Self {
             task: Task::Upload {
@@ -96,6 +104,7 @@ impl Dialog {
             });
         }
         let extract = action == Action::Extract;
+        ensure!(!extract || t.can_extract(), "Select one supported archive");
         let name = if files.len() > 1 {
             "Archive".into()
         } else {
@@ -137,6 +146,9 @@ impl Dialog {
         };
         Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h)
     }
+    fn reconnect_button(r: Rect) -> Rect {
+        Rect::new(r.x + 2, r.bottom() - 2, 13, 1)
+    }
     fn buttons(&self, r: Rect) -> (Rect, Rect) {
         let width = if matches!(
             self.task,
@@ -175,7 +187,7 @@ impl Dialog {
         self.fields[0].1 = Address::new(format!("{stem}.{ext}"));
     }
     pub fn draw(&self, d: &Desk, f: &mut Frame) {
-        let p = d.theme.palette();
+        let p = d.apps.theme.palette();
         let r = self.layout(f.area());
         let (title, button) = match self.task {
             Task::Connect => (" Remote · SSH ", " Connect "),
@@ -190,14 +202,14 @@ impl Dialog {
             Task::Download { .. } => (" Send to my PC ", " Send  Y "),
             Task::Upload { .. } => (" Upload local files? ", "Upload  Y"),
         };
-        panel(f, r, title, p.accent, p.panel);
+        panel(f, r, title, p.accent, p.panel, d.border());
         let x = r.x + 2;
         let width = r.width - 4;
         for (i, (label, field)) in self.fields.iter().enumerate() {
             let y = r.y + 2 + i as u16;
             text(f, x, y, 12, label, p.dim, p.panel);
             let w = width - 13;
-            let focused = Some(i) == self.active && !d.connecting;
+            let focused = Some(i) == self.active && !d.connection.connecting();
             let (shown, col, selected) = field.visible(w as usize);
             let (fg, bg) = if selected && focused {
                 (p.panel, p.accent)
@@ -239,7 +251,7 @@ impl Dialog {
                     x,
                     r.y + 6,
                     width,
-                    "Connecting restarts TDesk and closes all windows.",
+                    "Open the server alongside your local files.",
                     p.ink,
                     p.panel,
                 );
@@ -261,12 +273,24 @@ impl Dialog {
                 address,
                 confirming: false,
             } => {
-                text(f, x, r.y + 2, width, "● Connected", p.green, p.panel);
+                text(f, x, r.y + 2, width, "SFTP session", p.accent, p.panel);
+                if !d.connection.connecting() {
+                    let button = Self::reconnect_button(r);
+                    text(
+                        f,
+                        button.x,
+                        button.y,
+                        button.width,
+                        " Reconnect R ",
+                        p.ink,
+                        p.bar,
+                    );
+                }
                 let dir = d.dir();
                 let path = if dir.remote {
                     dir.address()
                 } else {
-                    d.base.address()
+                    d.connection.base.address()
                 };
                 for (i, (label, value)) in
                     [("Address", address.as_str()), ("Folder", path.as_str())]
@@ -313,7 +337,7 @@ impl Dialog {
                     x,
                     r.y + 3,
                     width,
-                    "All windows and shells will close.",
+                    "Only remote windows and shells will close.",
                     p.dim,
                     p.panel,
                 );
@@ -433,7 +457,7 @@ impl Dialog {
                 ..
             }
         );
-        if d.connecting {
+        if d.connection.connecting() {
             text(
                 f,
                 r.right() - 18,
@@ -465,24 +489,32 @@ impl Dialog {
 
 impl Desk {
     fn cancel_dialog(&mut self) {
-        if let Task::Connected { confirming, .. } = &mut self.dialog.as_mut().unwrap().task
+        if let Overlay::Dialog(Dialog {
+            task: Task::Connected { confirming, .. },
+            ..
+        }) = &mut self.overlay
             && *confirming
         {
             *confirming = false;
         } else {
-            self.dialog = None;
+            self.overlay = Overlay::None;
         }
     }
     fn submit_dialog(&mut self) -> Result<()> {
-        if let Task::Connected { confirming, .. } = &mut self.dialog.as_mut().unwrap().task
+        if let Overlay::Dialog(Dialog {
+            task: Task::Connected { confirming, .. },
+            ..
+        }) = &mut self.overlay
             && !*confirming
         {
             *confirming = true;
             return Ok(());
         }
-        let dialog = self.dialog.as_ref().unwrap();
+        let Overlay::Dialog(dialog) = &self.overlay else {
+            unreachable!()
+        };
         match &dialog.task {
-            Task::Connected { .. } => return self.restart(None),
+            Task::Connected { .. } => return self.disconnect(),
             Task::Connect => {
                 let field = |i: usize| dialog.fields[i].1.text.clone();
                 let profile = Profile {
@@ -490,7 +522,7 @@ impl Desk {
                     key: field(1),
                     password: field(2),
                 };
-                return self.restart(Some(profile));
+                return self.connect(profile);
             }
             Task::Download { dir, files } => {
                 std::fs::create_dir_all(&dir.path)?;
@@ -508,15 +540,17 @@ impl Desk {
                 *extract,
             )?,
         }
-        self.dialog = None;
+        self.overlay = Overlay::None;
         Ok(())
     }
     pub fn dialog_key(&mut self, k: KeyEvent) -> Result<()> {
         use KeyCode::*;
-        if self.connecting {
+        if self.connection.connecting() {
             return Ok(());
         }
-        let form = self.dialog.as_mut().unwrap();
+        let Overlay::Dialog(form) = &mut self.overlay else {
+            unreachable!()
+        };
         if let Task::Upload { index, files, .. } = &mut form.task {
             match k.code {
                 Up => *index = index.saturating_sub(1),
@@ -524,8 +558,8 @@ impl Desk {
                 Char('y' | 'Y')
                     if k.kind != KeyEventKind::Press
                         || !KeyModifiers::SHIFT.contains(k.modifiers)
-                        || self.area.width < 48
-                        || self.area.height < 12 =>
+                        || self.wm.area.width < 48
+                        || self.wm.area.height < 12 =>
                 {
                     return Ok(());
                 }
@@ -542,6 +576,17 @@ impl Desk {
                 }
         );
         match k.code {
+            Char('r' | 'R')
+                if matches!(
+                    form.task,
+                    Task::Connected {
+                        confirming: false,
+                        ..
+                    }
+                ) =>
+            {
+                return self.reconnect();
+            }
             Esc => self.cancel_dialog(),
             Char('y' | 'Y') if confirm => return self.submit_dialog(),
             Char('n' | 'N') | Enter if confirm => self.cancel_dialog(),
@@ -564,14 +609,26 @@ impl Desk {
         Ok(())
     }
     pub fn dialog_mouse(&mut self, m: MouseEvent) -> Result<()> {
-        if self.connecting || m.kind != MouseEventKind::Down(MouseButton::Left) {
+        if self.connection.connecting() || m.kind != MouseEventKind::Down(MouseButton::Left) {
             return Ok(());
         }
-        let form = self.dialog.as_mut().unwrap();
-        let r = form.layout(self.area);
+        let Overlay::Dialog(form) = &mut self.overlay else {
+            unreachable!()
+        };
+        let r = form.layout(self.wm.area);
         let (x, y) = (m.column, m.row);
         let p = (x, y).into();
         let (cancel, primary) = form.buttons(r);
+        if matches!(
+            form.task,
+            Task::Connected {
+                confirming: false,
+                ..
+            }
+        ) && Dialog::reconnect_button(r).contains(p)
+        {
+            return self.reconnect();
+        }
         if !r.contains(p) || cancel.contains(p) {
             self.cancel_dialog()
         } else if primary.contains(p) {

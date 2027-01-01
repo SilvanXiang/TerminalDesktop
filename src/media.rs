@@ -33,22 +33,25 @@ impl crate::Desk {
     pub fn load_thumbnail(&mut self, visible: Vec<Location>) -> Result<()> {
         // Recompute the next job from the current frame on each completion.
         // No batch of requests can outlive a scroll or a directory change.
-        if let Some(loc) = &self.thumbnails.active {
+        if let Some(loc) = &self.render.thumbnails.active {
             if !visible.contains(loc) {
-                self.thumbs.remove(loc);
+                self.render.thumbs.remove(loc);
             }
             return Ok(());
         }
-        let Some(loc) = visible.iter().find(|loc| !self.thumbs.contains_key(*loc)) else {
+        let Some(loc) = visible
+            .iter()
+            .find(|loc| !self.render.thumbs.contains_key(*loc))
+        else {
             return Ok(());
         };
-        if self.thumbs.len() >= 192 {
-            self.thumbs.retain(|key, _| visible.contains(key));
+        if self.render.thumbs.len() >= 192 {
+            self.render.thumbs.retain(|key, _| visible.contains(key));
         }
-        let tx = self.thumbnails.worker.get_or_insert_with(|| {
+        let tx = self.render.thumbnails.worker.get_or_insert_with(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let events = self.tx.clone();
-            let session = self.session;
+            let session = self.connection.generation;
             std::thread::spawn(move || {
                 for loc in rx {
                     let img = Store(None)
@@ -63,8 +66,8 @@ impl crate::Desk {
             tx
         });
         tx.try_send(loc.clone())?;
-        self.thumbnails.active = Some(loc.clone());
-        self.thumbs.insert(loc.clone(), None);
+        self.render.thumbnails.active = Some(loc.clone());
+        self.render.thumbs.insert(loc.clone(), None);
         Ok(())
     }
 }
@@ -198,9 +201,9 @@ impl Media {
         )?);
         Ok(media)
     }
-    pub fn video_ready(&mut self, result: Result<Box<Video>>) {
+    pub fn video_ready(&mut self, result: Result<Box<Video>>, workers: &crate::jobs::Workers) {
         match result.and_then(|mut player| {
-            player.start(0.)?;
+            player.start(0., workers)?;
             Ok(player)
         }) {
             Ok(player) => {

@@ -1,8 +1,4 @@
-use crate::{
-    Msg,
-    desk::Desk,
-    fs::{Location, Store},
-};
+use crate::fs::{Location, Store};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File},
@@ -364,7 +360,7 @@ fn run_helper(
 }
 
 // SFTP-only servers can still use the local codecs.
-fn copy_tree(
+pub(crate) fn copy_tree(
     store: &Store,
     source: &Location,
     dir: &Location,
@@ -396,7 +392,7 @@ fn copy_tree(
     Ok(())
 }
 
-fn run(
+pub(crate) fn run(
     store: &Store,
     dir: &Location,
     mut files: Vec<Location>,
@@ -470,12 +466,24 @@ fn run(
     if !unpack {
         return copy_tree(store, &result, dir, cancel, &mut Vec::new());
     }
-    let staging = dir.join(&tmp.name())?;
+    publish_tree(store, &result, dir, name, &tmp.name(), cancel)
+}
+
+pub(crate) fn publish_tree(
+    store: &Store,
+    result: &Location,
+    dir: &Location,
+    name: &str,
+    temp_name: &str,
+    cancel: &Cancel,
+) -> Result<()> {
+    let target = dir.join(name)?;
+    let staging = dir.join(temp_name)?;
     store.mkdir_private(&staging)?;
     let mut created = Vec::new();
-    let upload = copy_tree(store, &result, &staging, cancel, &mut created).and_then(|_| {
+    let upload = copy_tree(store, result, &staging, cancel, &mut created).and_then(|_| {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-        store.rename(&staging.join(name)?, &target)
+        store.rename(&staging.join(&result.name())?, &target)
     });
     // Only delete paths created by this transfer, children before their parents.
     if let Err(err) = &upload {
@@ -489,32 +497,4 @@ fn run(
         .delete(&staging)
         .with_context(|| format!("Could not clean up {}", staging.address()))?;
     upload
-}
-impl Desk {
-    pub fn archive(
-        &mut self,
-        dir: Location,
-        files: Vec<Location>,
-        name: String,
-        unpack: bool,
-    ) -> Result<()> {
-        ensure!(self.copying.is_none(), "One transfer is already running");
-        dir.join(&name)?;
-        ensure!(unpack || supported(&name), "Choose .zip, .rar or .7z");
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.copying = Some(cancel.clone());
-        let (store, tx) = (self.store.clone(), self.tx.clone());
-        self.transfer = if unpack {
-            "Extracting · F12 cancel"
-        } else {
-            "Compressing · F12 cancel"
-        }
-        .into();
-        std::thread::spawn(move || {
-            let result =
-                run(&store, &dir, files, &name, unpack, &cancel).map(|_| format!("Created {name}"));
-            let _ = tx.send(Msg::Archived(dir, result));
-        });
-        Ok(())
-    }
 }
