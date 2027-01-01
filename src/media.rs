@@ -232,6 +232,11 @@ impl Media {
         covered: bool,
         pixels: &mut Pixels,
     ) -> Result<()> {
+        use ratatui_image::{
+            picker::ProtocolType,
+            protocol::{ImageSource, halfblocks::Halfblocks},
+        };
+        let covered = covered && picker.protocol_type() != ProtocolType::Halfblocks;
         let key = (r.width, r.height, covered, self.zoom);
         if !self.cache.as_ref().is_some_and(|(old, _)| *old == key) {
             let (img, target) = self.zoom.view(&self.img, r, picker.font_size());
@@ -240,15 +245,21 @@ impl Media {
             } else {
                 picker
             };
-            let p = picker.new_protocol(
-                img,
-                Rect::new(0, 0, target.width, target.height),
-                if r.height > 3 {
-                    Resize::Scale(None)
-                } else {
-                    Resize::Fit(None)
-                },
-            )?;
+            let bounds = Rect::new(0, 0, target.width, target.height);
+            let resize = if r.height > 3 {
+                Resize::Scale(None)
+            } else {
+                Resize::Fit(None)
+            };
+            let p = if self.video.is_some() && picker.protocol_type() == ProtocolType::Halfblocks {
+                // The block encoder already downsamples to two pixels per cell.
+                let cell = picker.font_size();
+                let source = ImageSource::new(img, cell, image::Rgba([0; 4]));
+                let area = resize.render_area(&source, cell, bounds);
+                Protocol::Halfblocks(Halfblocks::new(source.image, area)?)
+            } else {
+                picker.new_protocol(img, bounds, resize)?
+            };
             self.cache = Some((key, Arc::new(p)));
         }
         let p = &self.cache.as_ref().unwrap().1;
