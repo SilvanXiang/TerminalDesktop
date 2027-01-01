@@ -240,24 +240,21 @@ impl View<'_> {
                 );
             }
             App::About => {
-                middle(f, body, body.y + 1, "TerminalDesktop", p.accent, p.panel);
-                middle(
+                let y = body.y + (body.height - 6) / 2;
+                let x = body.x + 19;
+                text(f, x, y, 21, "Terminal Desktop", p.accent, p.panel);
+                text(f, x, y + 1, 21, env!("CARGO_PKG_VERSION"), p.ink, p.panel);
+                text(
                     f,
-                    body,
-                    body.y + 2,
-                    env!("CARGO_PKG_VERSION"),
-                    p.ink,
-                    p.panel,
-                );
-                middle(
-                    f,
-                    body,
-                    body.y + 4,
+                    x,
+                    y + 3,
+                    21,
                     &format!("{mode}  ·  {:?}", self.render.picker.protocol_type()),
                     p.dim,
                     p.panel,
                 );
-                middle(f, body, body.y + 6, "Computerization", p.gold, p.panel);
+                text(f, x, y + 4, 21, "Computerization", p.gold, p.panel);
+                self.mark(f, Rect::new(body.x + 4, y, 11, 5))?;
             }
             App::Help(scroll) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -268,6 +265,61 @@ impl View<'_> {
             }
         }
 
+        Ok(())
+    }
+    fn mark(&mut self, f: &mut Frame, area: Rect) -> Result<()> {
+        let p = self.apps.theme.palette();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.over
+            && self.render.picker.protocol_type() != ratatui_image::picker::ProtocolType::Halfblocks
+        {
+            let cache = &mut self.render.mark;
+            if cache
+                .as_ref()
+                .is_none_or(|(theme, _)| *theme != self.apps.theme)
+            {
+                let icon = image::load_from_memory(include_bytes!("../../images/mark.png"))?;
+                let Color::Rgb(r, g, b) = p.panel else {
+                    unreachable!()
+                };
+                let mut bg = image::RgbaImage::from_pixel(
+                    icon.width(),
+                    icon.height(),
+                    image::Rgba([r, g, b, 255]),
+                );
+                image::imageops::overlay(&mut bg, &icon, 0, 0);
+                *cache = Some((
+                    self.apps.theme,
+                    Box::new(crate::media::Media::still(bg.into())),
+                ));
+            }
+            let (_, icon) = cache.as_mut().unwrap();
+            return icon.draw(f, area, &self.render.picker, false, &mut self.render.pixels);
+        }
+        let blue = Color::from_u32(0x1955b3);
+        let (x, y) = (area.x, area.y);
+        text(f, x, y, 10, "█▀▀▀▀▀▀▀▀", blue, p.panel);
+        for row in 1..=3 {
+            text(
+                f,
+                x,
+                y + row,
+                1,
+                if row == 3 { "▀" } else { "█" },
+                blue,
+                p.panel,
+            );
+            text(
+                f,
+                x + 2,
+                y + row,
+                9,
+                if row == 2 { "   >_    " } else { "         " },
+                Color::White,
+                blue,
+            );
+        }
+        text(f, x + 2, y + 4, 9, "▀▀▀▀▀▀▀▀▀", blue, p.panel);
         Ok(())
     }
     fn properties(

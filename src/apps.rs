@@ -134,7 +134,7 @@ impl App {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Settings => Some((44, 12)),
-            Self::About => Some((44, 11)),
+            Self::About => Some((44, 12)),
             Self::Help(_) => Some((80, 31)),
             _ => None,
         }

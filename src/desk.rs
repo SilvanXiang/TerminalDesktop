@@ -151,6 +151,8 @@ pub struct FileOps {
 pub struct RenderState {
     pub picker: Picker,
     pub pixels: crate::media::Pixels,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mark: Option<(theme::Theme, Box<Media>)>,
     pub thumbs: HashMap<Location, Option<Media>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub thumbnails: crate::media::Thumbnails,
@@ -260,6 +262,8 @@ pub fn new_desk(
         render: RenderState {
             picker,
             pixels: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            mark: None,
             thumbs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             thumbnails: Default::default(),
